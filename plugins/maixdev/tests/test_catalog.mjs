@@ -13,22 +13,34 @@ async function json(path) {
   return JSON.parse(await readFile(path, 'utf8'))
 }
 
-test('real maixdev entry includes one skill, four model-tiered agents, one hook group and two MCP servers', async () => {
+const team = [
+  ['teamdev-architect', 'fable'],
+  ['teamdev-architecture-reviewer-feasibility', 'opus'],
+  ['teamdev-architecture-reviewer-impact', 'opus'],
+  ['teamdev-architecture-reviewer-requirements', 'opus'],
+  ['teamdev-code-reviewer', 'opus'],
+  ['teamdev-developer', 'sonnet'],
+  ['teamdev-task-planner', 'opus'],
+  ['teamdev-test-developer', 'opus'],
+  ['teamdev-test-runner', 'sonnet'],
+]
+
+test('real maixdev entry includes both skills, thirteen agents, one hook group and two MCP servers', async () => {
   const marketplace = await json(join(ROOT, '.claude-plugin/marketplace.json'))
   const entries = marketplace.plugins.filter((entry) => entry.name === 'maixdev')
   assert.equal(entries.length, 1)
   assert.equal(entries[0].source, './plugins/maixdev')
   const components = await collectComponents(PLUGIN, 'maixdev')
-  assert.deepEqual(components.skills.map((item) => item.name), ['fastdev'])
+  assert.deepEqual(components.skills.map((item) => item.name), ['fastdev', 'teamdev'])
   assert.deepEqual(components.agents.map((item) => [item.name, item.model]), [
-    ['design-reviewer', 'opus'], ['developer', 'sonnet'], ['reviewer', 'opus'], ['test-developer', 'opus'],
+    ['design-reviewer', 'opus'], ['developer', 'sonnet'], ['reviewer', 'opus'], ...team, ['test-developer', 'opus'],
   ])
   assert.equal(components.hooks.length, 1)
   assert.deepEqual(components.hooks[0].events, ['PreToolUse', 'SubagentStart'])
   assert.ok(components.hooks[0].description)
   assert.deepEqual(components.commands, [])
   assert.deepEqual(components.mcpServers, [{ name: 'context7' }, { name: 'tavily' }])
-  assert.equal(Object.values(components).reduce((count, items) => count + items.length, 0), 8)
+  assert.equal(Object.values(components).reduce((count, items) => count + items.length, 0), 18)
 })
 
 test('native configuration and explicit main-session entry retain the approved defaults', async () => {
@@ -65,6 +77,42 @@ test('hook declaration explicitly requests failure blocking without claiming hos
   assert.equal(pre.hooks[0].timeout, 10)
   assert.equal(pre.hooks[0].command, 'python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/guard.py" hook')
   assert.equal(config.hooks.SubagentStart[0].hooks[0].command, 'python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/guard.py" observe')
+})
+
+test('teamdev is explicit, with isolated role names, precise hook matching and restricted tools', async () => {
+  const entry = await readFile(join(PLUGIN, 'skills/teamdev/SKILL.md'), 'utf8')
+  const skill = parseFrontmatter(entry, 'teamdev')
+  assert.equal(skill.name, 'teamdev')
+  assert.equal(skill['disable-model-invocation'], true)
+  for (const field of ['context', 'model', 'effort', 'allowed-tools']) assert.equal(skill[field], undefined)
+  const { hooks } = await json(join(PLUGIN, 'hooks/hooks.json'))
+  const start = new RegExp(hooks.SubagentStart[1].matcher)
+  const check = hooks.PreToolUse[1]
+  assert.equal(check.hooks[0].onFailure, 'block')
+  assert.equal(check.hooks[0].timeout, 10)
+  for (const tool of ['Edit', 'Write']) assert.match(tool, new RegExp(check.matcher))
+  for (const group of [hooks.SubagentStart[1], check]) assert.match(group.hooks[0].command, /scripts\/teamdev\//)
+  for (const other of ['maixdev:developer', 'maixdev:teamdev-unknown', 'other:teamdev-developer']) {
+    assert.doesNotMatch(other, start)
+  }
+  for (const [name, model] of team) {
+    const text = await readFile(join(PLUGIN, `agents/${name}.md`), 'utf8')
+    const role = parseFrontmatter(text, name)
+    assert.equal(role.name, name)
+    assert.equal(role.model, model)
+    assert.equal(role.background, true)
+    for (const field of ['hooks', 'mcpServers', 'permissionMode', 'effort']) assert.equal(role[field], undefined)
+    assert.match(`maixdev:${name}`, start)
+    assert.doesNotMatch(`maixdev:${name}-extra`, start)
+    assert.doesNotMatch(`other:maixdev:${name}`, start)
+    const expected = ['Read', 'Grep', 'Glob', 'Write', 'Edit', 'ToolSearch', 'SendMessage', 'WebSearch', 'WebFetch',
+      'mcp__plugin_maixdev_context7__resolve-library-id', 'mcp__plugin_maixdev_context7__query-docs',
+      'mcp__plugin_maixdev_tavily__tavily_search', 'mcp__plugin_maixdev_tavily__tavily_extract']
+    if (name === 'teamdev-test-runner') expected.push('Bash', 'mcp__chrome-devtools__*')
+    assert.deepEqual(role.tools.split(/,\s*/).sort(), expected.sort(), name)
+    assert.ok(entry.includes(`maixdev:${name}`), name)
+    assert.doesNotMatch(text, /skills\/fastdev|scripts\/guard\.py/)
+  }
 })
 
 test('local Markdown links point to real plugin resources', async () => {

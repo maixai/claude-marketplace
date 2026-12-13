@@ -13,6 +13,17 @@ import tempfile
 
 
 ROLES = {"maixdev:developer", "maixdev:test-developer", "maixdev:reviewer"}
+TEAMDEV_TYPES = {
+    "maixdev:teamdev-architect",
+    "maixdev:teamdev-architecture-reviewer-requirements",
+    "maixdev:teamdev-architecture-reviewer-impact",
+    "maixdev:teamdev-architecture-reviewer-feasibility",
+    "maixdev:teamdev-task-planner",
+    "maixdev:teamdev-test-developer",
+    "maixdev:teamdev-developer",
+    "maixdev:teamdev-test-runner",
+    "maixdev:teamdev-code-reviewer",
+}
 LIMIT = 10000
 
 
@@ -342,7 +353,7 @@ def check_edit(event):
     agent = event.get("agent_id")
     # Explicitly unrelated roles and the main session do not use this policy.
     if isinstance(role, str) and role.startswith("maixdev:"):
-        require(role in ROLES, "unknown fastdev role")
+        require(role in ROLES or role in TEAMDEV_TYPES, "unknown fastdev role")
     if role not in ROLES and (role or not agent):
         require(not known_identity(event.get("session_id"), agent), "known fastdev identity has a conflicting agent type; ask Main to rebind")
         return None

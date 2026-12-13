@@ -253,7 +253,7 @@ test('generated catalog: real plugin exposes only configuration definitions and 
   assert.ok(plugin, 'Run the real collector before checking the generated catalog')
   const manifest = await json('.claude-plugin/plugin.json')
   assert.deepEqual(plugin.components.mcpServers, [{ name: 'context7' }, { name: 'tavily' }])
-  assert.equal(Object.values(plugin.components).reduce((count, items) => count + items.length, 0), 8)
+  assert.equal(Object.values(plugin.components).reduce((count, items) => count + items.length, 0), 18)
   for (const [name] of SERVERS) {
     assert.deepEqual(plugin.manifest.userConfig[`${name}_api_key`], manifest.userConfig[`${name}_api_key`])
   }
