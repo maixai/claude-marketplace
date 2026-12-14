@@ -13,7 +13,56 @@ Maixai 用于构建产品的软件开发 Harness
 /maixdev:teamdev resume order-cancel-01
 ```
 
-先确认业务目标、边界和验收标准。架构师给出方案，三名审查者分别检查需求覆盖、影响和可行性。由你明确批准最终方案，团队才会拆分和开发。人工修订后可选择是否再审。每个单元由不同角色编写测试、实现和验证。全量回归后可选择代码审查及修复项。不自动提交或发布。
+### 方案评审与批准
+
+```mermaid
+flowchart TD
+    accTitle: teamdev 方案评审与批准
+    accDescr: 三名审查者并行评审同一版方案。重大问题解决后，由你明确批准最终版本，团队才能拆分任务。
+    scope([你确认目标、范围和验收标准]) --> design[架构师拟定方案]
+    design --> parallel[三人并行独立评审]
+    parallel --> coverage[核对需求覆盖]
+    parallel --> impact[排查业务影响]
+    parallel --> feasibility[验证可行性]
+    coverage & impact & feasibility --> review[汇总意见，解决并复核重大问题]
+    review --> decision{你审阅方案}
+    decision -->|要求修改| revise[架构师修订方案]
+    revise -.->|你要求复审| parallel
+    revise -.->|你不要求复审| decision
+    decision -->|明确批准当前版本| plan([拆分业务单元])
+
+    classDef default fill:#edf5ff,stroke:#257de0,color:#142f50
+    classDef user fill:#fff2e6,stroke:#e76624,color:#602b10,stroke-width:2px
+    class scope,decision user
+```
+
+### 逐单元开发与验收
+
+```mermaid
+flowchart TD
+    accTitle: teamdev 逐单元测试先行与全量回归
+    accDescr: 测试作者、开发者和验证者分工协作。当前单元通过后才开始下一个，全部通过后再做全量回归。代码审查和修复由你选择。
+    baseline([采集测试基线]) --> tests[测试作者写测试]
+    tests --> check[验证者检查测试能否抓错]
+    check -.->|不能| tests
+    check -->|能，冻结测试| implement[开发者实现功能]
+    implement --> verify[验证者独立验收]
+    verify -.->|实现有误| implement
+    verify -->|通过，进入下一单元| tests
+    verify -->|全部单元通过| regression[验证者做全量回归]
+    regression -->|验收通过| choice{要审查代码吗？}
+    choice -->|是| review[独立代码审查]
+    review -.->|你选定修复项| fix[修复并重验该单元]
+    fix --> regression
+    choice -->|否| done([交付总结与记录])
+    review -->|不修复| done
+
+    classDef default fill:#edf5ff,stroke:#257de0,color:#142f50
+    classDef user fill:#fff2e6,stroke:#e76624,color:#602b10,stroke-width:2px
+    class choice user
+```
+
+团队不会自动提交或发布。
 
 `status` 只读查看进度，不启动团队。任务默认保存在 `<工作目录>/documents/maixdev/teamdev/<任务标识>/`，使用同一 `docs_base_dir` 配置。退出后用 `resume` 选择任务，也可指定名称或原绝对目录。不要与未结束的 fastdev 或其他写任务交错修改同一工作区。
 
@@ -21,7 +70,7 @@ Maixai 用于构建产品的软件开发 Harness
 
 只在任务需要时启动监测。角色未及时确认或进度停滞会触发检查，不直接判失败。无法证实旧执行已退出时暂停，避免重复写入。宿主进程退出或不能接收事件时需人工续作。Write/Edit 保护用于防误改，不是系统沙箱；插件启用时若检查程序无法运行或超时，也可能阻塞其他写入。
 
-## 开始开发
+## 快速开发：fastdev
 
 调用 `/maixdev:fastdev`，说明你要开发的功能或修复的问题：
 
@@ -29,12 +78,32 @@ Maixai 用于构建产品的软件开发 Harness
 /maixdev:fastdev 为订单增加取消操作，已发货订单不能取消。
 ```
 
-根据提示确认需求；命中架构设计评审条件时，先完成设计评审并取得设计批准，再选择开发模式：
+```mermaid
+flowchart TD
+    accTitle: fastdev 设计评审、开发模式与验收
+    accDescr: 按需评审设计，再由你选择测试先行或普通开发。两种模式都要回归验收，通过后你可以选择代码审查和修复项。
+    scope([你确认目标、范围和验收标准]) --> gate{需评审设计？}
+    gate -->|是| design[独立评审设计草案]
+    design --> approve([你明确批准设计])
+    gate -->|否| constraints[记录设计约束和免审理由]
+    approve & constraints --> mode([你选择开发模式])
+    mode -->|测试先行| tests[测试作者先写用例]
+    tests --> implement[开发者实现并验证]
+    implement -->|下一组| tests
+    mode -->|普通开发| normal[开发者完成业务实现和必要测试]
+    implement -->|各组通过| verify[开发者回归测试，主会话核对证据]
+    normal --> verify
+    verify -->|验收通过| choice{要审查代码吗？}
+    choice -->|是| review[独立代码审查]
+    review -->|你批准修复| fix[按原模式修复，重新验收受影响项]
+    choice -->|否| done([交付结果])
+    review -->|不修复| done
+    fix -->|通过| done
 
-- **测试先行**：先编写测试，再逐步实现功能。
-- **普通开发**：统一完成业务实现和必要测试。
-
-开发完成后，可以选择是否进行代码审查。
+    classDef default fill:#edf5ff,stroke:#257de0,color:#142f50
+    classDef user fill:#fff2e6,stroke:#e76624,color:#602b10,stroke-width:2px
+    class scope,approve,mode,choice user
+```
 
 ## 模型档位
 

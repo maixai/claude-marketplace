@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import PluginComponents from '../components/PluginComponents.vue'
@@ -94,8 +94,22 @@ const readmeHtml = computed(() => {
     replacement.innerHTML = heading.innerHTML
     heading.replaceWith(replacement)
   }
+  // Keep the original source as a fallback without counting diagrams as code examples.
+  const examples: HTMLPreElement[] = []
+  for (const pre of document.body.querySelectorAll('pre')) {
+    if (!pre.querySelector('code.language-mermaid')) {
+      examples.push(pre)
+      continue
+    }
+    const figure = document.createElement('figure')
+    figure.className = 'prose-diagram'
+    figure.tabIndex = 0
+    figure.setAttribute('aria-busy', 'true')
+    pre.before(figure)
+    figure.append(pre)
+  }
   // Frame examples consistently without changing their code or inventing file names.
-  for (const [index, pre] of [...document.body.querySelectorAll('pre')].entries()) {
+  for (const [index, pre] of examples.entries()) {
     const code = pre.querySelector('code')
     const language = [...(code?.classList ?? [])].find((name) => name.startsWith('language-'))?.slice(9) ?? ''
     const label = /^[a-z0-9_+#.-]{1,32}$/i.test(language) ? language.toUpperCase() : 'CODE'
@@ -135,6 +149,23 @@ const readmeHtml = computed(() => {
   }
   return document.body.innerHTML.trim()
 })
+
+const readme = ref<HTMLElement | null>(null)
+watch([readme, readmeHtml], async ([root]): Promise<void> => {
+  const figures = root?.querySelectorAll<HTMLElement>('.prose-diagram[aria-busy]')
+  if (!figures?.length) return
+
+  try {
+    const { renderDiagram } = await import('../readme-diagrams')
+    for (const figure of figures) {
+      if (!figure.isConnected) break
+      await renderDiagram(figure)
+    }
+  } catch {
+    // A failed chunk download must not hide the Markdown source.
+    for (const figure of figures) figure.removeAttribute('aria-busy')
+  }
+}, { flush: 'post' })
 </script>
 
 <template>
@@ -197,8 +228,8 @@ const readmeHtml = computed(() => {
             <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 3h8l4 4v14H6V3Zm8 0v5h4M9 12h6M9 16h6" /></svg>
             使用说明
           </h2>
-          <!-- Raw HTML is disabled at build time; this layer only normalizes the reading hierarchy. -->
-          <div v-if="readmeHtml" class="prose" v-html="readmeHtml"></div>
+          <!-- Raw HTML is disabled at build time. Diagrams render after the README mounts. -->
+          <div v-if="readmeHtml" ref="readme" class="prose" v-html="readmeHtml"></div>
           <p v-else class="section-note">暂无额外使用说明，请参考组件介绍。</p>
         </section>
 
