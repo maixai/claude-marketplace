@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ def identity(path):
     return [info.st_dev, info.st_ino]
 
 
-class RunnerTest(unittest.TestCase):
+class TaskFixture(unittest.TestCase):
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(sandbox.cleanup)
@@ -66,6 +67,8 @@ class RunnerTest(unittest.TestCase):
     def record(self):
         return json.loads(self.receipt.read_text())
 
+
+class RunnerTest(TaskFixture):
     def start(self, program=WAIT):
         self.command["argv"][-1] = program
         self.save()
@@ -274,6 +277,542 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.invoke().returncode, 1)
         self.assertEqual(self.record()["exit_code"], 23)
         self.assertTrue(self.record()["group_empty"])
+
+
+def build(cid, source, cwd, *requires):
+    capture = dict(format="build", stream=None, mapping=None, rules=[], approval_ref="approved",
+                   limits=dict(event_bytes=4096, output_bytes=2000000, buffer_bytes=16384))
+    return dict(id=cid, argv=PYTHON + ["-c", source], cwd=str(cwd), timeout=5,
+                kind="build", capture=capture, requires=list(requires))
+
+
+def fingerprint(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class BatchTest(TaskFixture):
+    def setUp(self):
+        super().setUp()
+        self.folder = self.receipt.parent
+        self.intent = self.folder / ".batch.json"
+        self.source = self.work / "asset.opaque"
+        self.source.write_bytes(b"version 1")
+        self.later = self.work / "later"
+        self.first = build("c1", WRITE, self.work)
+        self.second = build("c2", WRITE.replace("marker", "later"), self.work)
+        self.check = dict(id="one", command="c1", kind="build", cases=[])
+        self.plan = dict(input_id="v1", files={str(self.source): fingerprint(self.source),
+                                             str(self.work / "missing"): None},
+                         dirs={str(self.work): identity(self.work)}, conditions="offline",
+                         checks=[self.check, dict(self.check, id="two", command="c2", cases=[])])
+        self.state.update(schema=2, revision=9, session_generation=1, phase_revision=2,
+                          scope="unit", unit="U01", plan=self.plan, history={}, monitor=None)
+        owner = {k: self.state[k] for k in ("schema", "task_dir", "task_id", "session_id",
+                                           "session_generation", "workspace")}
+        for name in ("task_dir", "workspace", "session_id"):
+            (self.data / f"{name}-{digest(owner[name])}.json").write_text(json.dumps(owner))
+        self.spec = {k: self.state[k] for k in ("task_dir", "task_id", "session_id", "session_generation",
+                                               "boot_id", "phase", "phase_revision", "scope", "unit")}
+        self.spec.update(version=2, request_id="r1", generation=1, agent_id="agent1", input_id="v1",
+                         checks=["one", "two"], commands=[self.first, self.second], batch_budget=7,
+                         host_timeout=72, stop_method="cancel", effects_ref="offline",
+                         report=str(self.folder / "verify.md"))
+        del self.pending["command"]
+        self.pending.update(batch=self.spec, task_id="host", session_id="session", unit="U01",
+                            phase_revision=2, scope="unit", input_id="v1", dispatched=time.monotonic(),
+                            files={self.spec["report"]: [str(self.task), identity(self.task)]})
+        self.register()
+
+    def register(self):
+        self.spec.update(plan_sha256=digest(self.plan), input_stamp=digest(self.plan["files"]))
+        self.batch_hash = self.pending["batch_sha256"] = digest(self.spec)
+        self.pending.update(ack_time=time.monotonic(), checks=self.spec["checks"], report=self.spec["report"],
+                            plan_sha256=self.spec["plan_sha256"], input_stamp=self.spec["input_stamp"])
+        self.state["updated"] = time.monotonic()
+        self.save()
+
+    def cli(self, action="run-batch", *extra):
+        return super().cli(action, command=self.batch_hash) + list(extra)
+
+    def batch(self):
+        return json.loads(self.intent.read_text())
+
+    def launch(self, inject=""):
+        cmd = self.cli()
+        if inject:
+            code = ("import importlib.util,os,sys,time; sys.argv.pop(0); "
+                    "s=importlib.util.spec_from_file_location('runner',sys.argv[0]); "
+                    "r=importlib.util.module_from_spec(s); s.loader.exec_module(r); "
+                    + inject + "; sys.exit(r.main())")
+            cmd = PYTHON + ["-c", code] + cmd[len(PYTHON):]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.communicate, timeout=8)
+        return proc
+
+    def wait_for(self, proc, predicate):
+        until = time.monotonic() + 4
+        while not predicate():
+            if proc.poll() is not None or time.monotonic() >= until:
+                self.fail(proc.communicate(timeout=8))
+            time.sleep(0.005)
+
+    def revoke(self):
+        self.pending.update(stopped_batch=self.pending.pop("batch"), frozen="revoked")
+        self.state["revision"] += 1
+        self.save()
+
+    def test_documented_capture_examples_register_and_collect(self):
+        guide = RUNNER.parents[2] / "skills/teamdev/references/runner.md"
+        examples = [json.loads(part.split("```", 1)[0]) for part in guide.read_text().split("```json\n")[1:]]
+        self.assertEqual([ex["format"] for ex in examples], ["json-lines", "text-lines", "build"])
+        self.spec["checks"][0] = self.check["id"] = "check-1"
+        for capture in examples:
+            with self.subTest(fmt=capture["format"]):
+                self.first["capture"] = capture
+                self.first["kind"] = self.check["kind"] = "build" if capture["format"] == "build" else "test"
+                self.check["cases"] = []
+                source = WRITE
+                if self.check["kind"] == "test":
+                    self.check["cases"] = [dict(suite="stock", test="case-1", attempts=1)]
+                    source = "import sys; print('case-1 PASS\\n1 passed', file=sys.stderr)"
+                    if capture["stream"] == "stdout":
+                        rows = [dict(group="stock", state="opened"),
+                                dict(group="stock", name="case-1", state="opened"),
+                                dict(group="stock", name="case-1", state="ok"), dict(group="stock", state="ok")]
+                        source = "; ".join(f"print({json.dumps(row)!r})" for row in rows)
+                self.first["argv"][-1] = source
+                self.register()
+                result = self.invoke()
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(self.record()["capture_status"], "complete")
+                self.folder.rename(self.folder.with_name(capture["format"]))
+
+    def test_nonzero_continues_in_order_and_binds_raw_bytes(self):
+        self.first["argv"][-1] = WRITE + "; raise SystemExit(23)"
+        self.second["argv"][-1] = (
+            "import json; from pathlib import Path; "
+            "r=json.loads(Path('task-01/verification/r1/c1.json').read_bytes()); "
+            "assert r['group_empty'] and r['exit_code']==23; Path('later').touch()")
+        self.register()
+        before = self.state_file.read_bytes()
+        outcome = self.invoke()
+        self.assertEqual(outcome.returncode, 1, outcome)
+        self.assertTrue(self.later.exists())
+        batch = self.batch()
+        self.assertEqual(batch["status"], "finished")
+        self.assertEqual(batch["batch_hard_deadline"], batch["started_at"] + 7)
+        self.assertEqual(self.state_file.read_bytes(), before)
+        self.assertEqual(self.folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(len(list(self.folder.iterdir())), 5)
+        for path in self.folder.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.stat().st_nlink, 1)
+        for i, member in enumerate(batch["members"], 1):
+            path = self.folder / f"c{i}.json"
+            record = json.loads(path.read_bytes())
+            self.assertEqual(member, dict(id=f"c{i}", status="exited", reason=None,
+                                          receipt_sha256=fingerprint(path)))
+            self.assertEqual(record["command_sha256"], digest(self.spec["commands"][i - 1]))
+            self.assertEqual(record["ordinal"], i)
+            self.assertEqual(record["capture_status"], "complete")
+            self.assertEqual(record["result_sha256"], fingerprint(self.folder / f"c{i}.results.jsonl"))
+            self.assertEqual(record["executor"], batch["executor"])
+            self.assertLessEqual(record["deadline"], batch["batch_hard_deadline"])
+        self.assertGreater(record["deadline"], self.record()["deadline"])
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertEqual(self.batch(), batch)
+
+    def test_failed_dependency_skips_only_that_branch(self):
+        self.first["argv"][-1] = "raise SystemExit(1)"
+        self.second["requires"] = ["c1"]
+        self.spec["commands"].append(build("c3", WRITE, self.work))
+        self.spec["checks"].append("three")
+        self.plan["checks"].append(dict(self.check, id="three", command="c3"))
+        self.register()
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.later.exists())
+        self.assertFalse(list(self.folder.glob("*c2*")))
+        self.assertEqual(self.batch()["members"][1], dict(id="c2", status="not_run",
+                                                         receipt_sha256=None, reason="dependency"))
+        self.assertEqual(self.batch()["status"], "stopped")
+
+    def test_validate_entire_batch_before_first_side_effect(self):
+        alias = self.work / "alias"
+        alias.symlink_to(self.work)
+        for obj, key, bad in ((self.pending, "acked", False), (self.pending, "task_id", ""),
+                              (self.spec, "host_timeout", 71.9), (self.spec, "generation", True),
+                              (self.second, "id", "c1"), (self.second, "cwd", str(alias)),
+                              (self.second, "timeout", True), (self.first, "requires", ["c2"]),
+                              (self.second, "kind", "test"), (self.second, "argv", []),
+                              (self.second["capture"], "format", "unknown"),
+                              (self.plan["dirs"], str(self.work), [0, 1])):
+            with self.subTest(key=key, bad=bad):
+                old, obj[key] = obj[key], bad
+                self.register()
+                self.assertEqual(self.invoke().returncode, 2)
+                self.assertFalse(self.intent.exists())
+                obj[key] = old
+        self.register()
+        self.spec["commands"].reverse()
+        self.save()
+        self.assertEqual(self.invoke().returncode, 2)
+        self.spec["commands"].reverse()
+        self.pending["command"] = self.command
+        self.save()
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertEqual(subprocess.run(super().cli(), capture_output=True, timeout=8).returncode, 2)
+        del self.pending["command"]
+        self.save()
+        wrong = self.cli()
+        wrong[-2] = "2"
+        self.assertEqual(subprocess.run(wrong, capture_output=True, timeout=8).returncode, 2)
+        self.folder.mkdir(mode=0o700, parents=True)
+        target = self.folder / "c2.results.jsonl"
+        target.symlink_to(self.later)
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertTrue(target.is_symlink())
+        self.assertFalse(self.marker.exists())
+
+    def test_preflight_and_postflight_detect_asset_drift(self):
+        self.source.write_text("different")
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertFalse(self.marker.exists())
+        self.source.write_bytes(b"version 1")
+        self.first["argv"][-1] = WRITE + "; Path('missing').touch()"
+        self.register()
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.later.exists())
+        self.assertTrue(self.record()["group_empty"])
+
+    def test_replay_and_cancel_running_after_freeze(self):
+        self.first["argv"][-1] = WAIT
+        self.register()
+        proc = self.launch()
+        self.wait_for(proc, self.marker.exists)
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertEqual(self.invoke("cancel-batch").returncode, 2)
+        folder = os.open(self.folder, os.O_DIRECTORY)
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX)
+            proc.send_signal(signal.SIGSTOP)
+        finally:
+            os.close(folder)
+        try:
+            self.revoke()
+            self.assertEqual(self.invoke("cancel-batch").returncode, 0)
+            self.assertTrue(self.batch()["cancel_requested"])
+        finally:
+            proc.send_signal(signal.SIGCONT)
+        self.assertEqual(proc.wait(timeout=6), 2)
+        self.assertEqual(self.record()["status"], "cancelled")
+        self.assertTrue(self.record()["group_empty"])
+        self.assertFalse(self.later.exists())
+        self.assertEqual(self.batch()["members"][1]["reason"], "cancelled")
+
+    def test_gate_freeze_and_between_members_cancel(self):
+        for gate in (True, False):
+            with self.subTest(gate=gate):
+                # Pause after the running/terminal member commit but outside the directory lock.
+                condition = "'running'" if gate else "'exited'"
+                path = self.work / ("gate" if gate else "between")
+                hook = f"""
+original = r.Receipt.lock
+@r.contextmanager
+def pause(self):
+    with original(self):
+        yield
+    if self.name == 'c1.json' and self.record and self.record.get('status') == {condition} and not os.path.exists({str(path)!r}):
+        open({str(path)!r},'w').close()
+        time.sleep(0.5)
+r.Receipt.lock = pause
+"""
+                proc = self.launch("exec(" + repr(hook) + ")")
+                self.wait_for(proc, path.exists)
+                self.revoke()
+                if not gate:
+                    self.assertEqual(self.invoke("cancel-batch").returncode, 0)
+                self.assertEqual(proc.wait(timeout=6), 2)
+                self.assertEqual(self.marker.exists(), not gate)
+                self.assertFalse(self.later.exists())
+                self.assertTrue(self.record()["group_empty"])
+                self.assertEqual(self.record()["status"], "revoked" if gate else "exited")
+                self.assertEqual(self.batch()["members"][1]["reason"], "revoked" if gate else "cancelled")
+                if gate:
+                    self.folder.rename(self.folder.with_name("first"))
+                    self.pending["batch"] = self.pending.pop("stopped_batch")
+                    del self.pending["frozen"]
+                    self.save()
+
+    def test_two_full_pipes_and_safe_pagination(self):
+        sentinel = "PRIVATE_SENTINEL"
+        mapping = dict(event_key="action", suite_key="group", case_key="name", attempt_key=None,
+                       detail_key="note", events=[dict(value=e, level="either", event=e)
+                                                  for e in ("begin", "pass", "fail")])
+        events = []
+        self.first["kind"] = self.check["kind"] = "test"
+        cap = self.first["capture"]
+        cap.update(format="json-lines", stream="stdout", mapping=mapping)
+        expected = {}
+        for group in ("A", "B", "C"):
+            events.append(dict(group=group, action="begin"))
+            for n in range(80):
+                name = f"case-{group}-{n}"
+                self.check["cases"].append(dict(suite=group, test=name, attempts=1))
+                events.append(dict(group=group, name=name, action="begin"))
+                if n:
+                    source = f"{group}:{n}"
+                    expected[(group, name, 1)] = (source, f"CODE-{name}")
+                    cap["rules"].append(dict(stream="stdout", check_id="one", test_id=name, event="detail",
+                                             match="contains", token="wrong total", code=f"CODE-{name}", source=source))
+                events.append(dict(group=group, name=name, action="fail" if n else "pass",
+                                   note=f"{group}:{n} wrong total {sentinel}" if n else "ok"))
+            events.append(dict(group=group, action="fail"))
+        payload = self.work / "events"
+        payload.write_text("".join(json.dumps(e) + "\n" for e in events))
+        self.first["argv"][-1] = (
+            "import os; from pathlib import Path; Path('marker').open('a').write('1'); "
+            f"[(os.write(2, b'{sentinel} fake-receipt\\n'*50), os.write(1, e)) "
+            "for e in open('events','rb')]; raise SystemExit(1)")
+        self.register()
+        outcome = self.invoke()
+        self.assertEqual(outcome.returncode, 1, outcome)
+        self.assertLess(len(outcome.stdout), 1024)
+        self.assertNotIn(sentinel, outcome.stdout + outcome.stderr)
+        for path in self.folder.iterdir():
+            self.assertNotIn(sentinel.encode(), path.read_bytes())
+        results = self.folder / "c1.results.jsonl"
+        rows = [json.loads(line) for line in results.read_bytes().splitlines()]
+        self.assertEqual({(e["suite"], e["test"], e["attempt"]): (e["source"], e["code"])
+                          for e in rows if e["event"] == "detail"}, expected)
+        self.assertEqual({(e["suite"], e["test"]) for e in rows if e["event"] == "pass"},
+                         {(g, f"case-{g}-0") for g in "ABC"})
+        actual, offset = [], 0
+        while offset is not None:
+            page = self.invoke("results", "c1", str(offset), "100")
+            self.assertEqual(page.returncode, 0, page)
+            data = json.loads(page.stdout)
+            self.assertLessEqual(len(data["records"]), 100)
+            actual.extend(data["records"])
+            offset = data["next_offset"]
+            if offset is not None:
+                self.assertEqual(offset, len(actual))
+                self.assertLessEqual(offset, len(rows))
+        self.assertEqual(actual, rows)
+        for extra in (("c1", "0", "101"), ("c1", "-1", "1"), ("../c1", "0", "1")):
+            self.assertEqual(self.invoke("results", *extra).returncode, 2)
+        results.write_bytes(results.read_bytes() + b'{"secret":"PRIVATE_SENTINEL"}\n')
+        damaged = self.invoke("results", "c1", str(len(rows)), "1")
+        self.assertEqual(damaged.returncode, 2)
+        self.assertNotIn(sentinel, damaged.stdout + damaged.stderr)
+        self.assertEqual(self.marker.read_text(), "1")
+
+    def test_timeout_signal_start_failure_and_writer_with_held_pipes(self):
+        for i, (source, expected) in enumerate((
+                (WAIT, "timed_out"), ("import os; os.kill(os.getpid(), 15)", "exited"),
+                (None, "exited"), ("import os,time; time.sleep(3) if os.fork()==0 else None", "residual"))):
+            with self.subTest(i=i):
+                self.spec["batch_budget"] = 0.5 if not i else 4
+                self.first["argv"] = PYTHON + ["-c", source] if source else [str(self.work / "not-installed")]
+                self.register()
+                self.assertEqual(self.invoke().returncode, 2)
+                self.assertFalse(self.later.exists())
+                record = self.record()
+                self.assertEqual(record["status"], expected)
+                self.assertTrue(record["group_empty"])
+                self.assertEqual(record["deadline"], self.batch()["batch_hard_deadline"])
+                self.assertEqual(self.batch()["status"], "stopped")
+                self.assertLess(self.batch()["finished_at"] - self.batch()["started_at"], 2)
+                self.folder.rename(self.folder.with_name(str(i)))
+
+    def test_preclaim_slow_hash_does_not_block_revocation(self):
+        hook = f"""
+original = r.inputs
+def pause(files, hash_content=False):
+    result = original(files, hash_content)
+    if hash_content:
+        open({str(self.work / 'hashing')!r},'w').close()
+        time.sleep(.4)
+    return result
+r.inputs = pause
+"""
+        proc = self.launch("exec(" + repr(hook) + ")")
+        self.wait_for(proc, (self.work / "hashing").exists)
+        root = os.open(self.data, os.O_DIRECTORY)
+        try:
+            fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.revoke()
+        finally:
+            os.close(root)
+        self.assertNotEqual(proc.wait(timeout=5), 0)
+        self.assertFalse(self.intent.exists())
+        self.assertFalse(self.marker.exists())
+
+    def test_new_dangling_tail_at_gate_blocks_release_and_automatic_proof(self):
+        hook = """
+original = r.Receipt.lock
+@r.contextmanager
+def inject(self):
+    with original(self):
+        yield
+    if self.name == 'c1.json' and self.record and self.record['status'] == 'running':
+        link = self.folder + '/c2.results.jsonl'
+        if not os.path.lexists(link):
+            os.symlink('missing', link)
+r.Receipt.lock = inject
+"""
+        proc = self.launch("exec(" + repr(hook) + ")")
+        self.assertNotEqual(proc.wait(timeout=6), 0)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.later.exists())
+        self.assertTrue(self.record()["group_empty"])
+        self.assertTrue((self.folder / "c2.results.jsonl").is_symlink())
+        self.assertEqual(self.batch()["members"][1]["status"], "pending")
+
+    def test_history_page_rejects_rewritten_digest_chain(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        inventory = {p.name: fingerprint(p) for p in self.folder.iterdir()}
+        self.pending["exit"] = dict(inventory=inventory)
+        self.state["history"]["r1"] = self.state["pending"].pop("r1")
+        self.save()
+        self.assertEqual(self.invoke("results", "c1", "0", "1").returncode, 0)
+        result = self.folder / "c1.results.jsonl"
+        result.write_text('{"command_id":"c1","seq":1,"event":"PRIVATE_SENTINEL"}\n')
+        record = dict(self.record(), result_sha256=fingerprint(result))
+        self.receipt.write_text(json.dumps(record, sort_keys=True))
+        batch = self.batch()
+        batch["members"][0]["receipt_sha256"] = fingerprint(self.receipt)
+        self.intent.write_text(json.dumps(batch, sort_keys=True))
+        page = self.invoke("results", "c1", "0", "1")
+        self.assertEqual(page.returncode, 2)
+        self.assertNotIn("PRIVATE_SENTINEL", page.stdout + page.stderr)
+
+    def test_result_fsync_and_deadline_failures_preserve_exit_proof(self):
+        for mode in ("fsync", "deadline"):
+            with self.subTest(mode=mode):
+                if self.folder.exists():
+                    self.folder.rename(self.folder.with_name("prior-output"))
+                hook = f"""
+original = os.fsync
+clock = time.monotonic
+def fail(fd):
+    if '/.c1.results.jsonl-' in os.readlink('/proc/self/fd/' + str(fd)):
+        if {mode!r} == 'fsync':
+            raise OSError(28, 'result disk full')
+        r.time.monotonic = lambda: clock() + 5
+    original(fd)
+os.fsync = fail
+"""
+                proc = self.launch("exec(" + repr(hook) + ")")
+                _, stderr = proc.communicate(timeout=6)
+                self.assertEqual(self.batch()["status"], "stopped", (stderr.splitlines()[-1:], os.listdir(self.folder)))
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(self.batch()["reason"], "timed_out" if mode == "deadline" else "incomplete")
+                self.assertEqual(self.batch()["members"][0]["receipt_sha256"], fingerprint(self.receipt))
+                self.assertEqual(self.batch()["members"][1]["status"], "not_run")
+                self.assertEqual(self.record()["capture_status"], "incomplete")
+                self.assertIsNone(self.record()["result_sha256"])
+                self.assertEqual(self.record()["exit_code"], 0)
+                self.assertTrue(self.record()["group_empty"])
+                self.assertEqual(set(self.folder.iterdir()), {self.intent, self.receipt})
+                self.assertFalse(self.later.exists())
+                self.folder.rename(self.folder.with_name(mode))
+
+    def test_normal_reap_timeout_shares_one_stop_window_without_signalling(self):
+        for reaped in (False, True):
+            with self.subTest(reaped=reaped):
+                if self.folder.exists():
+                    self.folder.rename(self.folder.with_name("prior-reap"))
+                hook = f"""
+original = r.reap
+publish = r.Output.publish
+clock = time.monotonic
+def reap(proc, until=None):
+    def retry(proc, stop):
+        assert stop == until + 55
+        original(proc, stop)
+    def finish(output, stop):
+        assert stop == until + 60
+        return publish(output, stop)
+    r.reap = retry
+    r.Output.publish = finish
+    if {reaped!r}:
+        original(proc, until)
+    r.time.monotonic = lambda: clock() + 5
+    raise r.subprocess.TimeoutExpired('test', 0)
+def forbidden(*args):
+    raise AssertionError('already exited; must not signal')
+r.reap = reap
+r.stop = os.killpg = forbidden
+"""
+                proc = self.launch("exec(" + repr(hook) + ")")
+                _, stderr = proc.communicate(timeout=6)
+                self.assertEqual(self.batch()["status"], "stopped", (stderr.splitlines()[-1:], os.listdir(self.folder)))
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(self.batch()["reason"], "timed_out")
+                self.assertEqual(self.batch()["members"][1]["status"], "not_run")
+                self.assertTrue(self.record()["group_empty"])
+                self.assertEqual(self.record()["exit_code"], 0)
+                self.assertEqual(self.record()["capture_status"], "incomplete")
+                self.assertFalse(self.later.exists())
+                self.folder.rename(self.folder.with_name(str(reaped)))
+
+    def test_failed_result_cleanup_keeps_conflicting_evidence(self):
+        for collision in ("temp", "published"):
+            with self.subTest(collision=collision):
+                hook = f"""
+def replace(self, deadline):
+    name = self.temp if {collision!r} == 'temp' else self.name
+    if name == self.temp:
+        os.rename(name, 'moved', src_dir_fd=self.batch.fd, dst_dir_fd=self.batch.fd)
+    with open(self.batch.folder + '/' + name, 'xb') as conflicting:
+        conflicting.write(b'unrelated')
+    raise OSError('conflict')
+r.Output.publish = replace
+"""
+                proc = self.launch("exec(" + repr(hook) + ")")
+                self.assertNotEqual(proc.wait(timeout=6), 0)
+                self.assertTrue(any(p.read_bytes() == b"unrelated" for p in self.folder.iterdir()))
+                self.assertEqual(self.batch()["status"], "running")
+                self.assertFalse(self.later.exists())
+                self.folder.rename(self.folder.with_name(collision))
+
+    def test_partial_tail_and_result_write_error_are_incomplete(self):
+        for i, hook in enumerate(("", "from unittest.mock import Mock; r.Output.emit=Mock(side_effect=OSError(28,'disk full'))")):
+            with self.subTest(hook=hook):
+                self.first["argv"][-1] = "print('PRIVATE_SENTINEL',end='')" if not i else WRITE
+                self.register()
+                proc = self.launch(hook)
+                stdout, stderr = proc.communicate(timeout=6)
+                self.assertEqual(proc.returncode, 2)
+                self.assertNotIn("PRIVATE_SENTINEL", stdout + stderr)
+                self.assertTrue(self.record()["group_empty"])
+                self.assertEqual(self.record()["capture_status"], "incomplete")
+                self.assertFalse(self.later.exists())
+                self.folder.rename(self.folder.with_name(str(i)))
+
+    def test_capture_failure_does_not_block_reaping_or_leak_bytes(self):
+        for n, limit in enumerate(("event_bytes", "output_bytes")):
+            with self.subTest(limit=limit):
+                self.first["capture"]["limits"].update(event_bytes=4096, output_bytes=2000000)
+                self.first["capture"]["limits"][limit] = 8
+                self.first["argv"][-1] = "print('PRIVATE_SENTINEL',flush=True)"
+                if limit == "event_bytes":
+                    self.first["argv"][-1] += "; import time; time.sleep(3)"
+                self.register()
+                outcome = self.invoke()
+                self.assertEqual(outcome.returncode, 2)
+                self.assertNotIn("PRIVATE_SENTINEL", outcome.stdout + outcome.stderr)
+                self.assertFalse(self.later.exists())
+                self.assertTrue(self.record()["group_empty"])
+                self.assertEqual(self.record()["capture_status"], "incomplete")
+                self.assertEqual(self.batch()["members"][0]["reason"], "incomplete")
+                if limit == "event_bytes":
+                    self.assertEqual(self.record()["status"], "revoked")
+                    self.assertLess(self.record()["exit_code"], 0)
+                self.assertLess(self.batch()["finished_at"] - self.batch()["started_at"], 2)
+                self.folder.rename(self.folder.with_name(str(n)))
 
 
 if __name__ == "__main__":

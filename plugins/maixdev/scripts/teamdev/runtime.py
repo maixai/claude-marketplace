@@ -2,8 +2,10 @@
 """Teamdev control record, identity observation and Write/Edit preflight."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -36,6 +38,9 @@ NEXT = {'requirements': {'design'}, 'design': {'review', 'approval'},
         'verify': {'test', 'develop', 'final'}, 'final': {'test', 'develop', 'code-review', 'summary'},
         'code-review': {'test', 'summary'}, 'summary': set()}
 END = {'cancelled', 'closed'}
+VERIFICATION = {'baseline', 'red', 'verify', 'final'}
+PREFLIGHT = ContextVar('preflight', default=None)
+COMMON = {'action', 'task_dir', 'session_id', 'expected_revision'}
 SEGMENT = r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}'
 TEST = re.compile(r'(^|[./_-])(tests?|specs?|e2e|testdata|__tests__|fixtures?|__fixtures__|'
                   r'snapshots?|snap|__snapshots__|golden|expected|coverage|conftest|pytest|'
@@ -99,7 +104,7 @@ def digest(value):
 
 
 def load(p):
-    obj = json.loads(path(str(p)).read_text(encoding='utf-8'))
+    obj = json.loads(path(str(p)).read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
     check(isinstance(obj, dict), 'invalid record')
     return obj
 
@@ -155,14 +160,18 @@ def indexes(root, s):
 def registered(root, s):
     check(s['data_root'] == str(root) and s['data_identity'] == identity(root), 'plugin data changed')
     for p in indexes(root, s):
-        check(load(p) == owner(s), 'inconsistent ownership; reconcile before continuing')
+        check(digest(load(p)) == digest(owner(s)), 'inconsistent ownership; reconcile before continuing')
 
 
 def read_state(task):
     s = load(task / '.runtime' / 'state.json')
     checksum = s.pop('checksum')
-    check(s['schema'] == 1 and checksum == digest(s) and s['task_dir'] == str(task)
-          and s['phase'] in set(NEXT) | END, 'unknown or damaged control record')
+    check(type(s['schema']) is int and s['schema'] in (1, 2) and checksum == digest(s)
+          and s['task_dir'] == str(task) and s['phase'] in set(NEXT) | END, 'unknown or damaged control record')
+    legacy = {'command', 'stopped_command'}
+    batch = {'batch', 'stopped_batch', 'batch_sha256', 'interaction', 'supplements'}
+    for q in s['pending'].values():
+        check(not (legacy if s['schema'] == 2 else batch).intersection(q), 'mixed request versions')
     check(s['task_identity'] == identity(task) and s['workspace_identity'] == identity(directory(s['workspace'])),
           'task or workspace identity changed')
     return s
@@ -181,7 +190,8 @@ def initial(root, task, session, workspace, boot):
     check(re.fullmatch(r'[a-z][a-z0-9-]*-[a-z0-9]+', task.name), 'expected short English task name and suffix')
     check(task not in workspace.parents and task != workspace and task not in root.parents and task != root
           and root not in task.parents, 'invalid task root')
-    s = dict(schema=1, revision=0, task_id=uuid.uuid4().hex, task_dir=str(task), workspace=str(workspace),
+    s = dict(schema=2, revision=0, phase_revision=None, scope=None, plan=None, units=[], exemptions={},
+             baseline_taken=False, task_id=uuid.uuid4().hex, task_dir=str(task), workspace=str(workspace),
              workspace_identity=identity(workspace), data_root=str(root), data_identity=identity(root),
              session_id=session, session_generation=1, phase='requirements', unit=None, approval=None,
              boot_id=boot, monitor_generation=0, monitor=None, monitor_failures=0, pending={}, history={},
@@ -231,6 +241,8 @@ def permitted(s, role, rid, raw):
         name = project_file(s, p)
         check(role in {AUTHOR, DEV}, 'project file not owned by this role')
         if role == DEV:
+            if s['schema'] == 2 and s['unit'] in s['exemptions']:
+                check(raw in s['exemptions'][s['unit']]['files'], 'outside approved documentation scope')
             check(raw not in s['protected'] and not TEST.search(name), 'protected test asset')
             check(s['frozen_tests'], 'missing frozen test evidence')
         else:
@@ -241,6 +253,9 @@ def permitted(s, role, rid, raw):
         check(p.suffix == '.md' and p.relative_to(task).parts[0] not in
               {'.runtime', 'verification', 'reviews', 'research', 'issues', 'architecture.md'}
               and (rel != 'tasks.md' or s['plan_handed_off']), 'not a Main document')
+        return
+    if role == RUNNER and s['schema'] == 2:
+        check(rel == f"verification/{rid}/{s['phase']}.md", 'expected the exact phase report')
         return
     if role in REVIEWS:
         pattern = rf'reviews/{SEGMENT}/{REVIEWS[role]}\.md'
@@ -263,6 +278,45 @@ def grants(s, role, rid, files):
     return grants
 
 
+def marker(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def track(p, folder=False):
+    path(str(p), folder)
+    try:
+        info = p.lstat()
+    except FileNotFoundError:
+        value = None
+    else:
+        value = marker(info)
+    seen = PREFLIGHT.get()
+    if seen is not None:
+        check(seen.setdefault((p, folder), value) == value, 'artifact changed during preflight')
+    return value
+
+
+def artifact(p, read=False):
+    """Bind exact bytes and file identity; never hold the ownership lock while hashing."""
+    expected = track(p)
+    if expected is None:
+        return None, None
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(fd)
+        check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and marker(info) == expected,
+              'artifact identity changed')
+        h = hashlib.sha256()
+        raw = stream.read() if read else None
+        if read:
+            h.update(raw)
+        else:
+            for block in iter(lambda: stream.read(131072), b''):
+                h.update(block)
+        check(marker(os.fstat(fd)) == expected, 'artifact changed while hashing')
+    return h.hexdigest(), raw
+
+
 def stamp(s, files):
     check(isinstance(files, list) and files, 'missing explicit artifact inventory')
     manifest = {}
@@ -271,16 +325,250 @@ def stamp(s, files):
         if Path(s['task_dir']) not in p.parents:
             project_file(s, p)
         check('.runtime' not in p.parts, 'control records are not artifacts')
-        manifest[raw] = hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
+        manifest[raw] = artifact(p)[0]
     return dict(files=manifest, fingerprint=digest(manifest))
+
+
+def fields(obj, names):
+    check(isinstance(obj, dict) and set(obj) == set(names), 'unexpected or missing fields')
+
+
+def unique(values, empty=False):
+    check(isinstance(values, list) and (empty or values) and all(text(v) for v in values)
+          and len(values) == len(set(values)), 'expected a unique, explicit list')
+    return set(values)
+
+
+def plan_checks(s):
+    return {item['id']: item for item in s['plan']['checks']}
+
+
+def plan_dirs(s, dirs):
+    result = {}
+    for raw in dirs:
+        cwd = directory(raw)
+        check(Path(s['workspace']) in (cwd, *cwd.parents), 'command outside workspace')
+        result[raw] = list(track(cwd, True)[:2])
+    return result
+
+
+def current_plan(s):
+    plan = s['plan']
+    check(plan['files'] == stamp(s, list(plan['files']))['files']
+          and plan['dirs'] == plan_dirs(s, plan['dirs']), 'phase inputs changed')
+    if s['frozen_tests']:
+        check(stamp(s, s['protected']) == s['frozen_tests'], 'frozen tests changed')
+
+
+def enter_plan(s, a, new):
+    plan = a['plan']
+    fields(plan, ('input_id', 'files', 'dirs', 'checks', 'conditions'))
+    text(plan['input_id'])
+    text(plan['conditions'])
+    files = unique(plan['files'])
+    for raw in files:
+        project_file(s, path(raw))
+    check(set(s['protected']) <= files, 'missing protected files in verification plan')
+    dirs = plan_dirs(s, unique(plan['dirs'], empty=True))
+    items = plan['checks']
+    check(isinstance(items, list), 'expected a check list')
+    ids, cases, kinds = set(), set(), {}
+    for item in items:
+        fields(item, ('id', 'kind', 'command', 'cases'))
+        cid, kind, cmd = text(item['id']), item['kind'], item['command']
+        check(cid not in ids and kind in {'test', 'build', 'browser'}, 'invalid check identity')
+        ids.add(cid)
+        if kind == 'browser':
+            check(cmd is None, 'unexpected browser command')
+        else:
+            check(dirs and kinds.setdefault(segment(cmd), kind) == kind, 'inconsistent command mapping')
+        check(isinstance(item['cases'], list) and bool(item['cases']) == (kind == 'test'), 'invalid test list')
+        for case in item['cases']:
+            fields(case, ('suite', 'test', 'attempts'))
+            key = cmd, text(case['suite']), text(case['test'])
+            check(key not in cases and type(case['attempts']) is int and case['attempts'] > 0,
+                  'duplicate case or invalid attempts')
+            cases.add(key)
+    scope = 'project' if new in {'baseline', 'final'} else 'unit'
+    if scope == 'project':
+        s['unit'] = None
+    if new == 'baseline':
+        check(not s['baseline_taken'], 'cannot recreate a pre-change baseline')
+    if new == 'red' and s['unit'] in s['exemptions']:
+        check(not items and set(s['exemptions'][s['unit']]['files']) <= files
+              and s['pre_red_tests'] == stamp(s, s['protected']), 'invalid documentation exemption')
+    else:
+        check(items, 'missing mandatory checks')
+    s.update(phase_revision=s['revision'] + 1, scope=scope,
+             plan=dict(plan, files=stamp(s, plan['files'])['files'], dirs=dirs))
+
+
+def context(s):
+    return dict(phase_revision=s['phase_revision'], scope=s['scope'], unit=s['unit'],
+                phase='final' if s['phase'] == 'code-review' else s['phase'],
+                input_id=s['plan']['input_id'], plan_sha256=digest(s['plan']), input_stamp=digest(s['plan']['files']))
+
+
+def sources(s):
+    expected = context(s)
+    return {rid: q for rid, q in s['history'].items() if q['role'] == RUNNER and q['mode'] == 'work'
+            and q['outcome'] in {'complete', 'blocked', 'need-info'}
+            and all(q.get(k) == v for k, v in expected.items())}
+
+
+def check_history(s, rid, q):
+    prior = q['exit']
+    report = Path(q['report'])
+    check(artifact(report)[0] == prior['report_sha256'], 'report changed')
+    if 'batch' in q:
+        check(inventory(report.parent, q['batch'])[0] == prior['inventory'], 'batch evidence changed')
+        check(digest(q['batch']) == q['batch_sha256'], 'batch changed')
+    return set(prior['usable'])
+
+
+def gate(s, a):
+    current_plan(s)
+    checks = plan_checks(s)
+    if not checks:
+        exemption = s['exemptions'][s['unit']]
+        check(s['phase'] == 'red' and a['phase'] == 'develop' and not a.get('batch_refs')
+              and a['not_applicable'] == exemption['approval_ref']
+              and s['pre_red_tests'] == stamp(s, s['protected']), 'unapproved exemption')
+        return
+    verify_refs(s, a['batch_refs'], checks)
+
+
+def verify_refs(s, refs, checks):
+    check(isinstance(refs, list) and refs, 'expected current batch references')
+    if s['phase'] == 'code-review':
+        check(refs == s['final_refs'], 'final references changed')
+    current = sources(s)
+    expected = {}
+    for rid, q in current.items():
+        usable = check_history(s, rid, q)
+        if usable:
+            expected[rid] = usable
+    seen = set()
+    for ref in refs:
+        fields(ref, ('request_id', 'report_sha256', 'check_ids', 'decision_ref'))
+        rid = segment(ref['request_id'])
+        ids = unique(ref['check_ids'])
+        check(text(ref['decision_ref']) and expected.pop(rid, None) == ids and not seen.intersection(ids)
+              and ref['report_sha256'] == current[rid]['exit']['report_sha256'], 'invalid evidence reference')
+        seen.update(ids)
+    check(not expected and seen == set(checks), 'verification coverage incomplete')
+    if s['phase'] == 'final':
+        s['final_refs'] = refs
+
+
+def baseline_ref(s):
+    return dict(phase_revision=s['phase_revision'], plan_sha256=digest(s['plan']),
+                input_stamp=digest(s['plan']['files']))
+
+
+def reuse_baseline(s, a):
+    anchor = s['baseline_ref']
+    check(s['approval'] and text(a['scope_ref']) and digest(a['baseline_ref']) == digest(anchor)
+          and a['batch_refs'] == s['baseline_refs'], 'missing or changed baseline reference')
+    entries = [event for event in s['events'] if event.get('phase') == 'baseline'
+               and event['phase_revision'] == anchor['phase_revision']]
+    check(len(entries) == 1, 'missing original baseline plan')
+    # The workspace may now contain implementation changes. Recheck the original
+    # inputs against their sealed manifest, not against the post-change files.
+    original = dict(s, phase='baseline', phase_revision=anchor['phase_revision'],
+                    plan=entries[0]['plan'], unit=None, scope='project')
+    check(baseline_ref(original) == anchor, 'baseline inputs changed')
+    plan, checks = original['plan'], plan_checks(original)
+    scope = a['baseline_scope']
+    fields(scope, ('conditions', 'files', 'dirs', 'checks'))
+    check(scope['conditions'] == plan['conditions'] and unique(scope['files']) <= set(plan['files'])
+          and unique(scope['dirs'], empty=True) <= set(plan['dirs']) and isinstance(scope['checks'], list),
+          'uncovered baseline scope')
+    selected = unique([item['id'] for item in scope['checks']])
+    for item in scope['checks']:
+        check(item['id'] in checks and digest(item) == digest(checks[item['id']]), 'uncovered baseline check')
+    verify_refs(original, a['batch_refs'], checks)
+    for ref in a['batch_refs']:
+        request = s['history'][ref['request_id']]
+        needed = {checks[k]['command'] for k in selected.intersection(ref['check_ids'])}
+        for cmd in request.get('batch', {}).get('commands', []):
+            check(cmd['id'] not in needed or cmd['cwd'] in scope['dirs'], 'missing baseline command directory')
+    s['plan_handed_off'] = True
+
+
+def phase_v2(s, a, old, new):
+    if 'not_applicable' in a:
+        check(old == 'red' and new == 'develop' and not s['plan']['checks'], 'unexpected exemption')
+    if new == old:
+        check(new in VERIFICATION and s['approval'] and text(a['reopen_ref']), 'invalid phase reopening')
+        if new == 'baseline':
+            current_plan(s)
+    if new == 'plan':
+        s.update(exemptions={}, first_unit=None, first_assets=None)
+        check(isinstance(a.get('exemptions', []), list), 'expected a list of exemptions')
+        for item in a.get('exemptions', []):
+            fields(item, ('unit', 'files', 'approval_ref', 'preservation_ref'))
+            unit = segment(item['unit'])
+            check(unit not in s['exemptions'] and text(item['approval_ref']) and text(item['preservation_ref']),
+                  'unapproved documentation scope')
+            for raw in unique(item['files']):
+                project_file(s, path(raw))
+            s['exemptions'][unit] = item
+        if s['exemptions']:
+            s['first_unit'] = segment(a['first_unit'])
+            if s['first_unit'] in s['exemptions']:
+                for raw in unique(a['existing_tests']):
+                    project_file(s, path(raw))
+                s['first_assets'] = stamp(s, a['existing_tests'])
+                check(any(s['first_assets']['files'].values()), 'no assets to freeze for the first unit')
+    if ((old, new) in {('baseline', 'test'), ('red', 'develop'), ('red', 'verify'), ('verify', 'final'),
+                       ('final', 'code-review'), ('final', 'summary'), ('code-review', 'summary')}
+            or (old == 'verify' and new == 'test' and a['unit'] != s['unit'])):
+        gate(s, a)
+        if old == 'red' and new == 'verify':
+            text(a['counterexample_ref'])
+    if new == 'test':
+        if old == 'baseline':
+            s.update(baseline_ref=baseline_ref(s), baseline_refs=a['batch_refs'])
+        elif old == 'plan':
+            reuse_baseline(s, a)
+        unit = segment(a['unit'])
+        if old in {'baseline', 'plan'} and s.get('first_unit'):
+            check(unit == s['first_unit'], 'unexpected first unit')
+            if s['first_assets']:
+                check(s['first_assets'] == stamp(s, s['protected']), 'missing approved test inventory')
+        if old in ('final', 'code-review'):
+            check(unit in s['units'], 'unknown rework unit')
+        elif old in ('develop', 'red'):
+            check(unit == s['unit'], 'cannot skip unit verification')
+        if unit not in s['units']:
+            s['units'].append(unit)
+        s.update(baseline_taken=True, scope='unit', pre_red_tests=None)
+        if unit in s['exemptions']:
+            s['pre_red_tests'] = stamp(s, s['protected'])
+            check(any(s['pre_red_tests']['files'].values()), 'no existing assets for documentation work')
+    if old == 'final' and new == 'develop':
+        check(segment(a['unit']) in s['units'], 'unknown rework unit')
+        s.update(scope='unit', unit=a['unit'])
+    if new in VERIFICATION:
+        enter_plan(s, a, new)
+    elif new not in ('code-review', 'summary'):
+        s.update(plan=None, phase_revision=None)
+        if new in ('requirements', 'design'):
+            s['scope'] = None
 
 
 def phase(s, a):
     old, new = s['phase'], a['phase']
     check(not s['pending'] and not s['route_checks'] and not s['recoveries'], 'unresolved requests or routes')
-    check(new in NEXT[old] or new in {'requirements', 'design'}, 'invalid phase transition')
+    check(new in NEXT[old] or new in {'requirements', 'design'}
+          or (s['schema'] == 2 and new == old and old in VERIFICATION)
+          or (s['schema'] == 2 and old == 'plan' and new == 'test' and s['baseline_taken']),
+          'invalid phase transition')
     evidence = text(a['evidence'])
     check(new in WORK or not s['monitor'], 'stop monitoring before a human gate or summary')
+    if s['schema'] == 2:
+        phase_v2(s, a, old, new)
     if new in {'requirements', 'design'}:
         s.update(approval=None, frozen_tests=None, unit=None)
     if new == 'plan':
@@ -295,7 +583,15 @@ def phase(s, a):
         check(any(s['frozen_tests']['files'].values()), 'missing test assets')
     if new in {'develop', 'verify', 'final'}:
         check(s['frozen_tests'] and stamp(s, s['protected']) == s['frozen_tests'], 'frozen tests changed')
-    s['events'].append(dict(phase=new, evidence=evidence, approval=s['approval'], unit=s['unit']))
+    event = dict(phase=new, evidence=evidence, approval=s['approval'], unit=s['unit'])
+    if s['schema'] == 2:
+        event.update({k: a[k] for k in ('reopen_ref', 'counterexample_ref', 'not_applicable', 'batch_refs',
+                                        'exemptions') if k in a})
+        if old == 'plan' and new == 'test':
+            event.update(baseline_ref=s['baseline_ref'], baseline_scope=a['baseline_scope'], scope_ref=a['scope_ref'])
+        if new in VERIFICATION:
+            event.update(phase_revision=s['phase_revision'], plan=s['plan'], scope=s['scope'])
+    s['events'].append(event)
     s.update(phase=new, main_files={})
 
 
@@ -360,11 +656,88 @@ def request(s, a):
         q['files'] = grants(s, role, rid, a['files'])
     else:
         check(not a.get('files'), 'read-only request')
+    if s['schema'] == 2 and role == RUNNER and mode == 'work':
+        check(set(a) <= COMMON | {'role', 'mode', 'request_id', 'step', 'input_id', 'files', 'evidence',
+                                  'interaction', 'supplements'}, 'unknown runner request field')
+        check(len(a['files']) == 1 and q['input_id'] == s['plan']['input_id'], 'invalid report or input')
+        report = path(a['files'][0])
+        check(track(report) is None, 'report already exists')
+        q.update(context(s), report=str(report), supplements=a.get('supplements', []))
+        if 'interaction' in a:
+            q['interaction'] = a['interaction']
+            assign_checks(s, q, a['interaction'], interaction=True)
+    else:
+        check(not {'interaction', 'supplements'}.intersection(a), 'unexpected batch fields')
     s['pending'][rid] = q
 
 
+def assign_checks(s, q, ids, interaction=False):
+    current_plan(s)
+    checks = plan_checks(s)
+    selected = unique(ids)
+    check(selected <= set(checks) and (not interaction or all(checks[k]['kind'] == 'browser' for k in selected)),
+          'checks outside scope')
+    previous = sources(s)
+    # State objects are serialized with sorted keys. Use commit revisions for precedence.
+    latest = {cid: rid for rid in sorted(previous, key=lambda r: previous[r]['finished_revision'])
+              for cid in previous[rid]['checks']}
+    overlaps = selected.intersection(latest)
+    check(isinstance(q['supplements'], list) and (not q['supplements'] or overlaps == selected),
+          'expected exact supplemental checks')
+    for ref in q['supplements']:
+        fields(ref, ('request_id', 'check_ids', 'reason'))
+        rid = segment(ref['request_id'])
+        old = previous.get(rid)
+        covered = unique(ref['check_ids'])
+        check(old and old['outcome'] in {'blocked', 'need-info'} and not old['exit'].get('unresolved')
+              and text(ref['reason']) and old['step'] == q['step']
+              and covered <= overlaps and all(latest[k] == rid for k in covered)
+              and not covered.intersection(check_history(s, rid, old)), 'invalid supplemental checks')
+        overlaps -= covered
+    check(not overlaps, 'check already assigned; reconcile the original request')
+    q['checks'] = ids
+
+
+def authorize_batch(s, q, a):
+    fields(a, COMMON | {'request_id', 'checks', 'commands', 'batch_budget', 'host_timeout', 'stop_method', 'effects_ref'})
+    check(q['role'] == RUNNER and q['mode'] == 'work' and q['dispatched'] is None
+          and 'batch' not in q and 'interaction' not in q, 'batch cannot be authorized')
+    budget, host = positive(a['batch_budget']), positive(a['host_timeout'])
+    check(host - budget >= 65, 'insufficient host timeout margin')
+    assign_checks(s, q, a['checks'])
+    commands = a['commands']
+    check(isinstance(commands, list) and commands, 'missing commands')
+    trusted = path(str(Path(__file__).resolve().with_name('results.py')))
+    module = importlib.util.spec_from_file_location('teamdev_results', trusted)
+    results = importlib.util.module_from_spec(module)
+    module.loader.exec_module(results)
+    assigned = set()
+    for c in commands:
+        fields(c, ('id', 'argv', 'cwd', 'timeout', 'kind', 'capture', 'requires'))
+        cid = segment(c['id'])
+        check(cid not in assigned and unique(c['requires'], empty=True) <= assigned, 'invalid command order')
+        assigned.add(cid)
+        check(isinstance(c['argv'], list) and c['argv'] and all(text(x) for x in c['argv']), 'invalid argv')
+        check(c['cwd'] in s['plan']['dirs'] and positive(c['timeout']), 'invalid command location or timeout')
+        items = [item for item in s['plan']['checks'] if item['command'] == cid]
+        check(items and all(item['id'] in q['checks'] and item['kind'] == c['kind'] for item in items),
+              'command does not match planned checks')
+        try:
+            results.validate_capture(c, items)
+        except ValueError as exc:
+            raise Invalid('invalid capture specification') from exc
+    check(assigned == {item['command'] for item in s['plan']['checks']
+                       if item['id'] in q['checks'] and item['command']}, 'missing planned command')
+    spec = dict(context(s), version=2, task_id=s['task_id'], task_dir=s['task_dir'], session_id=s['session_id'],
+                session_generation=s['session_generation'], request_id=a['request_id'], agent_id=q['agent_id'],
+                generation=q['generation'], boot_id=s['boot_id'], checks=q['checks'], commands=commands,
+                batch_budget=budget, host_timeout=host, stop_method=text(a['stop_method']),
+                effects_ref=text(a['effects_ref']), report=q['report'])
+    q.update(batch=spec, batch_sha256=digest(spec))
+
+
 def match(q, a):
-    check(all(q[k] == a[k] for k in ('role', 'agent_id', 'generation', 'input_id')),
+    check(type(a['generation']) is int and all(q[k] == a[k] for k in ('role', 'agent_id', 'generation', 'input_id')),
           'stale or mismatched request identity')
 
 
@@ -373,6 +746,8 @@ def freeze(q, reason, now):
         q.update(frozen=reason, stop_deadline=now + 60)
         if 'command' in q:
             q['stopped_command'] = q.pop('command')
+        if 'batch' in q:
+            q['stopped_batch'] = q.pop('batch')
 
 
 def unique_fields(pairs):
@@ -428,12 +803,248 @@ def manual_receipt(s, q, a, command, r, fingerprint, boot, confirmation):
                 process_state='absent', user_confirmation=text(confirmation))
 
 
+BATCH_KEYS = set('executor started_at batch_hard_deadline cancel_requested status members finished_at reason'.split())
+MEMBER_KEYS = set('executor child deadline status cancel_requested exit_code group_empty finished_at '
+                  'result_sha256 capture_status'.split())
+TERMINAL = {'exited', 'cancelled', 'revoked', 'timed_out', 'residual'}
+
+
+def inventory(folder, spec, manual=False):
+    """Account for absent names too. Unexpected entries can never prove non-execution."""
+    names = {'.batch.json', Path(spec['report']).name}
+    receipts = {'.batch.json'}
+    for cmd in spec['commands']:
+        receipts.add(cmd['id'] + '.json')
+        names.add(cmd['id'] + '.results.jsonl')
+    names.update(receipts)
+    actual = {p.name for p in folder.iterdir()} if track(folder, True) else set()
+    check(manual or actual <= names, 'unresolved batch files')
+    files, records = {}, {}
+    for name in names | actual:
+        files[name], raw = artifact(folder / name, name in receipts)
+        if raw is not None:
+            try:
+                obj = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                check(manual, 'damaged execution receipt')
+                continue
+            check(isinstance(obj, dict), 'invalid execution receipt')
+            records[name] = obj
+    return files, records
+
+
+def process(proc, absent):
+    fields(proc, ('pid', 'ppid', 'pgid', 'sid', 'start_ticks'))
+    check(all(type(n) is int and n >= 0 for n in proc.values()) and proc['pid'] and proc['start_ticks'],
+          'invalid process identity')
+    if absent:
+        try:
+            os.stat('/proc/' + str(proc['pid']))
+        except FileNotFoundError:
+            return
+        raise Invalid('registered process still present or PID reused')
+
+
+def confirm_terminal_exit(proc):
+    # Only a sealed terminal receipt permits distinguishing an unrelated new
+    # process. An interrupted run or manual audit still requires an absent PID.
+    pid = str(proc['pid'])
+    try:
+        raw = Path('/proc', pid, 'stat').read_bytes()
+    except FileNotFoundError:
+        return
+    # The command name can include both spaces and right parentheses.
+    name, separator, rest = raw.rpartition(b')')
+    values = rest.split()
+    check(separator and name.startswith(pid.encode() + b' (') and len(values) > 19 and values[19].isdigit()
+          and int(values[19]) > 0 and int(values[19]) != proc['start_ticks'],
+          'registered process still present or unconfirmed')
+
+
+def receipt_keys(q, cmd=None, ordinal=None):
+    spec = q.get('batch') or q['stopped_batch']
+    expected = dict(version=2, task=spec['task_dir'], request_id=spec['request_id'], generation=spec['generation'],
+                    boot_id=spec['boot_id'], batch_sha256=q['batch_sha256'])
+    if cmd:
+        expected.update(command_id=cmd['id'], command_sha256=digest(cmd), ordinal=ordinal,
+                        format=cmd['capture']['format'])
+    return expected
+
+
+def validate_record(record, expected, keys, absent):
+    fields(record, keys | expected.keys())
+    check(all(type(record[k]) is type(v) and record[k] == v for k, v in expected.items())
+          and type(record['cancel_requested']) is bool, 'execution identity mismatch')
+    process(record['executor'], absent)
+    if 'child' in record:
+        child = record['child']
+        if child is None:
+            check(record['status'] == 'starting', 'missing child identity')
+        else:
+            process(child, absent)
+            check(child['ppid'] == record['executor']['pid'] and child['pid'] == child['pgid'] == child['sid'],
+                  'conflicting process group')
+
+
+def audit_batch(q, a, files, records, boot, confirmation):
+    spec = q.get('batch') or q['stopped_batch']
+    commands = spec['commands']
+    check(a['boot_id'] == spec['boot_id'] and a['process_state'] == 'absent' and a['inventory'] == files
+          and a['command_digests'] == {c['id']: digest(c) for c in commands}, 'incomplete execution inventory')
+    absent = boot == spec['boot_id']
+    executor = None
+    if '.batch.json' in records:
+        batch = records['.batch.json']
+        validate_record(batch, receipt_keys(q), BATCH_KEYS, absent)
+        executor = batch['executor']
+        check([m['id'] for m in batch['members']] == [c['id'] for c in commands], 'conflicting member identities')
+    for i, cmd in enumerate(commands, 1):
+        record = records.get(cmd['id'] + '.json')
+        if record is not None:
+            validate_record(record, receipt_keys(q, cmd, i), MEMBER_KEYS, absent)
+            executor = executor or record['executor']
+            check(executor == record['executor'] and record['group_empty'] is not False, 'unresolved processes')
+    return dict(inventory=files, command_digests=a['command_digests'], boot_id=spec['boot_id'], usable=[],
+                identity_audit=text(a['identity_audit']), process_audit=text(a['process_audit']),
+                process_state='absent', user_confirmation=text(confirmation))
+
+
+def batch_header(q, batch, now, absent):
+    spec = q.get('batch') or q['stopped_batch']
+    validate_record(batch, receipt_keys(q), BATCH_KEYS, absent)
+    start, hard = positive(batch['started_at']), positive(batch['batch_hard_deadline'])
+    check(q['acked'] and q['ack_time'] <= start <= now and hard == start + spec['batch_budget']
+          and hard == q.get('batch_hard_deadline', hard), 'invalid batch clock')
+    check(isinstance(batch['members'], list) and len(batch['members']) == len(spec['commands']),
+          'wrong number of batch members')
+    for m, cmd in zip(batch['members'], spec['commands']):
+        fields(m, ('id', 'status', 'receipt_sha256', 'reason'))
+        check(m['id'] == cmd['id'] and (m['reason'] is None or text(m['reason'])), 'wrong member order')
+    return hard
+
+
+def batch_result(q, files, records, now):
+    spec = q.get('batch') or q['stopped_batch']
+    batch = records.get('.batch.json')
+    terminal = isinstance(batch, dict) and batch.get('status') in ('finished', 'stopped')
+    hard = batch_header(q, batch, now, not terminal)
+    check('terminal_sha256' not in q or q['terminal_sha256'] == files['.batch.json'], 'batch terminal changed')
+    status = batch['status']
+    if status == 'running':
+        check(q.get('frozen') and batch['finished_at'] is None and batch['reason'] is None,
+              'executor did not close the batch')
+    else:
+        check(status in {'finished', 'stopped'} and batch['started_at'] <= positive(batch['finished_at']) <= now,
+              'invalid batch terminal state')
+        if status == 'finished':
+            check(not batch['cancel_requested'] and batch['reason'] in (None, 'dependency')
+                  and batch['finished_at'] <= hard, 'invalid normal traversal')
+        else:
+            text(batch['reason'])
+    success, collected = set(), set()
+    tail = False
+    last = batch['started_at']
+    checkpoints = {item['ordinal']: item for item in q['progress'] if 'ordinal' in item}
+    for i, (m, cmd) in enumerate(zip(batch['members'], spec['commands']), 1):
+        cid, state = cmd['id'], m['status']
+        receipt_name, result_name = cid + '.json', cid + '.results.jsonl'
+        depends = set(cmd['requires']) <= success
+        if state in {'pending', 'not_run'}:
+            check(i not in checkpoints and files[receipt_name] is None and files[result_name] is None
+                  and m['receipt_sha256'] is None, 'unstarted member has execution evidence')
+            if state == 'pending':
+                check(status == 'running' and m['reason'] is None, 'invalid pending tail')
+                tail = True
+            elif m['reason'] == 'dependency':
+                check(not tail and not depends, 'invalid dependency skip')
+            else:
+                check(status == 'stopped' and m['reason'] == batch['reason'], 'invalid stopped tail')
+                tail = True
+            continue
+        check(not tail and depends and state in TERMINAL and files[receipt_name]
+              and files[receipt_name] == m['receipt_sha256'], 'missing or inconsistent member receipt')
+        record = records[receipt_name]
+        validate_record(record, receipt_keys(q, cmd, i), MEMBER_KEYS, not terminal)
+        deadline, end = positive(record['deadline']), positive(record['finished_at'])
+        check(record['executor'] == batch['executor'] and record['status'] == state
+              and type(record['exit_code']) is int and record['group_empty'] is True
+              and record['capture_status'] in {'complete', 'incomplete'} and last <= end <= (batch['finished_at'] or now)
+              and last <= deadline <= min(hard, end + cmd['timeout'])
+              and (i not in checkpoints or deadline == checkpoints[i]['member_hard_deadline']),
+              'inconsistent member exit or deadline')
+        last = end
+        normal = (state == 'exited' and record['exit_code'] >= 0 and not record['cancel_requested']
+                  and record['capture_status'] == 'complete' and end <= deadline and m['reason'] is None)
+        if not normal:
+            check(status == 'stopped', 'abnormal member in a completed batch')
+            tail = True
+        elif record['exit_code'] == 0:
+            success.add(cid)
+        if normal and files[result_name] and files[result_name] == record['result_sha256']:
+            size = (Path(spec['report']).parent / result_name).stat().st_size
+            if 0 < size <= cmd['capture']['limits']['output_bytes']:
+                collected.add(cid)
+    if batch['reason'] == 'dependency':
+        check(any(m['reason'] == 'dependency' and m['status'] == 'not_run' for m in batch['members']),
+              'missing dependency skip')
+    if terminal:
+        confirm_terminal_exit(batch['executor'])
+        for name, record in records.items():
+            if name != '.batch.json':
+                confirm_terminal_exit(record['child'])
+    return collected, status == 'finished' and len(collected) == len(spec['commands'])
+
+
+def runner_proof(s, q, a, manual_boot, confirmation):
+    match(q, a)
+    check(not {'command_id', 'command', 'command_sha256', 'receipt_sha256', 'stopped_command'}.intersection(a),
+          'mixed exit evidence')
+    spec = q.get('batch') or q.get('stopped_batch')
+    report = Path(q['report'])
+    proof = dict(report_sha256=artifact(report)[0], usable=[])
+    check(proof['report_sha256'] == a['report_sha256'], 'incorrect report fingerprint')
+    complete = q['acked'] and bool(proof['report_sha256']) and report.stat().st_size > 0
+    checks = plan_checks(s)
+    collected = set()
+    if spec:
+        check(digest(spec) == q['batch_sha256'] == a['batch_sha256'], 'invalid batch identity')
+        proof.update(batch_sha256=q['batch_sha256'], command_exit=text(a['command_exit']),
+                     no_writers=text(a['no_writers']))
+        files, records = inventory(report.parent, spec, bool(manual_boot))
+        if manual_boot:
+            proof.update(audit_batch(q, a, files, records, manual_boot, confirmation))
+            return proof
+        collected, full = batch_result(q, files, records, clock()[1])
+        proof['inventory'] = files
+        complete = complete and full
+    if any(checks[k]['kind'] == 'browser' for k in q['checks']):
+        if a.get('interaction_ref') is not None:
+            proof['interaction_ref'] = text(a['interaction_ref'])
+            collected.add(None)
+        else:
+            complete = False
+    if not q.get('frozen') and not manual_boot:
+        if a['outcome'] == 'complete':
+            check(complete, 'incomplete execution, evidence or report')
+            current_plan(s)
+        if proof['report_sha256'] and report.stat().st_size:
+            proof['usable'] = [k for k in q['checks'] if checks[k]['command'] in collected]
+            if a['outcome'] != 'complete' and len(proof['usable']) == len(q['checks']):
+                # A fully collected, unresolved batch needs a new entry, not a selective replay.
+                proof['usable'] = []
+                proof['unresolved'] = True
+    return proof
+
+
 def proof(s, q, a, manual_boot=None, confirmation=None):
     result = dict(terminal=text(a['terminal']), side_effects=text(a['side_effects']))
     if manual_boot and 'task_id' not in q:
         result['process_audit'] = text(a['process_audit'])
     else:
         check(a['task_id'] == q['task_id'], 'host task mismatch')
+    if s['schema'] == 2 and q['mode'] == 'work' and q['role'] == RUNNER:
+        result.update(runner_proof(s, q, a, manual_boot, confirmation))
+        return result
     command = q.get('command') or q.get('stopped_command')
     if command:
         check(a['command_id'] == command['id'], 'wrong command exit evidence')
@@ -451,6 +1062,8 @@ def proof(s, q, a, manual_boot=None, confirmation=None):
 def archive(s, rid, outcome, evidence):
     q = s['pending'].pop(rid)
     q.update(outcome=outcome, evidence=evidence)
+    if s['schema'] == 2:
+        q['finished_revision'] = s['revision'] + 1
     s['history'][rid] = q
     recovery = s['recoveries'].get(q['role'])
     if recovery and (outcome in {'complete', 'blocked', 'need-info'} or
@@ -493,11 +1106,65 @@ def authorize(s, q, a):
     q.update(command=c, stop_method=text(a['stop_method']))
 
 
+def batch_progress(q, a, now, evidence):
+    spec = q['batch']
+    folder = Path(q['report']).parent
+    event = dict(time=now, evidence=evidence, batch_sha256=q['batch_sha256'])
+    if a['action'] == 'checkpoint':
+        i = a['ordinal']
+        check('report_started' not in q and type(i) is int and 1 <= i <= len(spec['commands'])
+              and i >= q.get('ordinal', 1), 'obsolete execution checkpoint')
+        cmd = spec['commands'][i - 1]
+        check(cmd['id'] == a['command_id'], 'wrong member')
+        batch = json.loads(artifact(folder / '.batch.json', True)[1], object_pairs_hook=unique_fields)
+        hard = batch_header(q, batch, now, False)
+        check(batch['status'] == 'running' and not batch['cancel_requested'] and batch['finished_at'] is None
+              and batch['reason'] is None and all(m['status'] in ({'exited', 'not_run'} if j < i else
+              {'claimed'} if j == i else {'pending'}) for j, m in enumerate(batch['members'], 1)),
+              'expected an active claim')
+        r = json.loads(artifact(folder / (cmd['id'] + '.json'), True)[1], object_pairs_hook=unique_fields)
+        validate_record(r, receipt_keys(q, cmd, i), MEMBER_KEYS, False)
+        limit = positive(r['deadline'])
+        check(r['status'] == 'running' and r['executor'] == batch['executor'] and not r['cancel_requested']
+              and r['capture_status'] == 'pending' and r['finished_at'] is None and r['group_empty'] is None
+              and r['exit_code'] is None and r['result_sha256'] is None and now < limit <= min(now + cmd['timeout'], hard)
+              and (q.get('ordinal') != i or q['member_hard_deadline'] == limit), 'invalid member deadline')
+        point = dict(ordinal=i, command_id=cmd['id'], batch_hard_deadline=hard, member_hard_deadline=limit)
+        q.update(point)
+        event.update(point)
+        q['deadline'] = min(now + positive(a['seconds']), limit, hard)
+    else:
+        check(a['action'] == 'progress' and not q.get('report_renewed'), 'no additional report time available')
+        files, records = inventory(folder, spec)
+        batch_result(q, files, records, now)
+        batch = records['.batch.json']
+        check(batch['status'] in {'finished', 'stopped'}
+              and files['.batch.json'] == q.setdefault('terminal_sha256', files['.batch.json']),
+              'batch not closed or changed')
+        end = batch['finished_at']
+        if 'report_started' not in q:
+            q.update(report_started=end, deadline=end + 600)
+        else:
+            check(now < end + 1200, 'reporting period elapsed')
+            q.update(report_renewed=True, deadline=min(end + 1200, now + 600))
+    q['progress'].append(dict(event, deadline=q['deadline']))
+
+
 def update_request(root, s, a, now):
     action, rid = a['action'], segment(a['request_id'])
     check(rid in s['pending'], 'request not pending')
     q = s['pending'][rid]
     role = q['role']
+    if s['schema'] == 2:
+        legacy = {'command', 'stopped_command', 'command_sha256', 'receipt_sha256'}
+        check(not legacy.intersection(a) and ('command_id' not in a or action == 'checkpoint'),
+              'legacy fields in a batch task')
+        if 'interaction' in q:
+            check(not {'commands', 'batch', 'batch_sha256', 'command_exit', 'no_writers'}.intersection(a),
+                  'command fields for interactive work')
+    else:
+        check(not {'commands', 'batch', 'batch_sha256', 'interaction', 'supplements'}.intersection(a),
+              'batch fields in a legacy task')
     if action == 'withdraw':
         check(q['dispatched'] is None, 'cannot withdraw dispatched work')
         archive(s, rid, 'withdrawn', text(a['evidence']))
@@ -539,18 +1206,27 @@ def update_request(root, s, a, now):
             retire(s, role)
         return
     check(not q.get('frozen') and q['phase'] == s['phase'], 'frozen or obsolete request')
+    runner = s['schema'] == 2 and role == RUNNER and q['mode'] == 'work'
+    if action == 'authorize-batch':
+        check(runner, 'batch authorization requires a v2 runner')
+        authorize_batch(s, q, a)
+        return
     if action == 'authorize-command':
+        check(s['schema'] == 1, 'single-command authorization requires a legacy task')
         if q['dispatched'] is not None:
             live(s, now)
         authorize(s, q, a)
         return
     if action == 'add-files':
-        check(q['mode'] == 'work', 'read-only request')
+        check(q['mode'] == 'work' and not runner, 'read-only request or fixed report')
         q['files'].update(grants(s, role, rid, a['files']))
         return
     if action == 'dispatched':
         live(s, now)
         check(q['dispatched'] is None, 'already dispatched')
+        if runner:
+            check(('batch' in q) != ('interaction' in q) and not path(q['report']).exists(),
+                  'missing authorization or report already exists')
         q.update(dispatched=now, deadline=now + 120)
         return
     check(q['dispatched'] is not None and 'task_id' in q, 'missing dispatch or host task id')
@@ -567,6 +1243,8 @@ def update_request(root, s, a, now):
         return
     match(q, a)
     check(q['mode'] != 'ready', 'readiness requires binding')
+    if 'batch' in q:
+        check(a['batch_sha256'] == q['batch_sha256'] == digest(q['batch']), 'batch digest mismatch')
     evidence = text(a['evidence'])
     if action == 'finish':
         outcome = a['outcome']
@@ -590,6 +1268,9 @@ def update_request(root, s, a, now):
     check(q['acked'] and not q.get('peer_id'), 'no progress extension for this request')
     check(evidence != q['ack_evidence'] and not any(ev['evidence'] == evidence for ev in q['progress']),
           'duplicate progress')
+    if 'batch' in q:
+        batch_progress(q, a, now, evidence)
+        return
     if action == 'grace':
         check(not q.get('grace') and now >= q['deadline'] and 'command' not in q, 'no diagnostic grace available')
         q['grace'] = True
@@ -676,6 +1357,33 @@ def change(root, s, a, now):
         update_request(root, s, a, now)
 
 
+def preflight(root, task, session, a):
+    action = a['action']
+    if action not in {'phase', 'request', 'authorize-batch', 'checkpoint', 'progress', 'finish', 'exit',
+                      'resume', 'archive-cancelled'}:
+        return None
+    s = read_state(task)
+    if s['schema'] == 1:
+        return None
+    registered(root, s)
+    check(s['revision'] == a['expected_revision'] and (s['phase'] not in END or
+          (s['phase'] == 'cancelled' and action in {'exit', 'archive-cancelled'})), 'obsolete request')
+    before = digest(s)
+    boot, now = clock()
+    markers = {}
+    token = PREFLIGHT.set(markers)
+    try:
+        if action in {'resume', 'archive-cancelled'}:
+            reconcile(root, s, a, session, boot, now)
+        else:
+            check(session == s['session_id'], 'wrong session')
+            current(s, boot, now)
+            change(root, s, a, now)
+    finally:
+        PREFLIGHT.reset(token)
+    return before, boot, now, s, markers
+
+
 def apply(a):
     action = text(a['action'])
     if action == 'candidates':
@@ -697,6 +1405,7 @@ def apply(a):
         return s if action == 'status' else stamp(s, a['files'])
     session, root = text(a['session_id']), store()
     check(type(a['expected_revision']) is int, 'expected integer revision')
+    prepared = preflight(root, task, session, a)
     with lock(root, create=action == 'init'):
         boot, now = clock()
         previous = None
@@ -709,7 +1418,20 @@ def apply(a):
             check(a['expected_revision'] == s['revision'], 'stale revision; reconcile before retrying')
             check(s['phase'] != 'closed' and (s['phase'] != 'cancelled'
                   or action in {'exit', 'launched', 'close', 'archive-cancelled'}), 'task closed or cancelled')
-            if action in {'resume', 'archive-cancelled'}:
+            if prepared:
+                before, checked_boot, checked_at, proposal, markers = prepared
+                check(boot == checked_boot and now >= checked_at and digest(s) == before,
+                      'control record changed during preflight')
+                for (p, folder), value in markers.items():
+                    check(track(p, folder) == value, 'artifact changed during preflight')
+                if action in {'resume', 'archive-cancelled'}:
+                    previous = indexes(root, s)[0]
+                    check(session == s['session_id'] or not path(str(index(root, 'session_id', session))).exists(),
+                          'new session already registered')
+                if action == 'checkpoint':
+                    check(now < proposal['pending'][a['request_id']]['deadline'], 'checkpoint expired')
+                s = proposal
+            elif action in {'resume', 'archive-cancelled'}:
                 previous = indexes(root, s)[0]
                 reconcile(root, s, a, session, boot, now)
             else:
@@ -791,7 +1513,7 @@ def edit(e):
 def main():
     command = sys.argv[1] if len(sys.argv) == 2 else None
     try:
-        result = {'observe': observe, 'apply': apply, 'hook': edit}[command](json.load(sys.stdin))
+        result = {'observe': observe, 'apply': apply, 'hook': edit}[command](json.load(sys.stdin, object_pairs_hook=unique_fields))
         if result is not None:
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
         return 0

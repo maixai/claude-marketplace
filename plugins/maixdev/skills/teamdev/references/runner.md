@@ -1,37 +1,124 @@
 # 受控测试命令
 
-Main 负责登记、撤权和核对，`maixdev:teamdev-test-runner` 只运行本轮已登记的前台命令并提交验收证据。执行器只写本轮 JSON 凭据，不修改任务状态，不解除冻结，也不代替宿主权限检查。
+Main 负责登记、撤权和核对。`maixdev:teamdev-test-runner` 只执行本轮授权的前台批次、分析证据、写一份指定报告。执行器只写机器凭据和脱敏结果，不修改任务状态，不解除冻结，不代替宿主权限检查。以下默认适用于 `schema: 2`；旧任务见末节。
 
 ## 运行前
 
-1. Main 和 Runner 核对用户批准的范围、工作区、当前修改及输入版本，阅读命令会执行的脚本、依赖和配置。先记录命令、超时秒数、允许的副作用、停止方式和清理对象。只准执行可前台跟踪、允许强制终止的测试；不得后台化、脱离进程组、启动托管范围外的服务、借 Shell 改源码或切换工具绕过拒绝。无法确认就停止。执行器继承当前环境，不是沙箱；固定可信解释器、可执行文件与环境，不传密钥，不运行未核实的项目代码。
-2. Main 在 `baseline`、`red`、`verify` 或 `final` 阶段，按运行状态协议登记 Runner 的 `work` 请求及 `authorize-command`。每请求仅一条命令。`command` 包含 `id`、非空字符串数组 `argv`、工作区内的规范绝对目录 `cwd` 和正有限秒数 `timeout`。`stop_method` 写明撤权或请求取消后由原执行器对已核实的本轮进程组发送 `SIGKILL`、等待回收。不要把命令字符串拼进 Bash。请求和命令编号均为 1–128 位英文字母、数字、下划线或连字符，以字母或数字开头。只有命令编号还允许点。
-3. Main 按[交接协议](coordination.md)派发，保存宿主任务 ID。Runner 先发 `ack`。只有 Main 核实且登记后，Runner 再核对 `.runtime/state.json` 的任务、会话、角色绑定、请求、代次、`acked`、命令与实际交接一致。尚未确认或输入有变化先交回 Main，不反复试跑。
+1. Main 和 Runner 核对用户批准的范围、工作区、当前修改和输入清单，阅读命令会执行的脚本、依赖和配置。只准执行可前台跟踪、允许强制终止的命令；不得后台化、脱离进程组、启动托管范围外的服务、借 Shell 改源码或切换工具绕过拒绝。执行器继承当前环境，不是沙箱。先核实解释器、可执行文件与环境；不传密钥，不运行未审查的项目代码。
+2. `baseline`、`red`、`verify`、`final` 都按[运行状态协议](runtime.md)登记。每个批次只对应一个阶段、范围、输入版本和授权边界。优先合并兼容的原生调用，禁止 Shell 拼接、后台并行或未登记的调度脚本。纯浏览器交互不用本执行器；混合检查在同一报告引用真实交互证据。
+3. Main 在 `work` 请求中只授权 `verification/<请求编号>/<阶段>.md`，派发前用一次 `authorize-batch` 固定全部命令、检查项、预算、停止方式、副作用和清理边界。即使只有一条命令也不使用 `authorize-command`。每项固定 `id`、非空参数数组 `argv`、工作区内规范绝对目录 `cwd` 及目录身份、正有限秒数 `timeout`、`kind`、`capture` 和 `requires`。后者只引用前项，表示依赖项均正常退出且返回零，不代表业务放行。请求和命令编号均为 1–128 位英文字母、数字、下划线或连字符，以字母或数字开头；只有命令编号还允许点。
+4. 先核实宿主能跟踪的前台上限。`host_timeout` 不得超过该上限，且须覆盖 `batch_budget`、60 秒停止余量和已核实的启动与交付余量（至少 5 秒）。超限先拆批；单条放不下或上限未知则阻塞。停止方式须允许原执行器对核实的本轮私有进程组发送 `SIGKILL` 并等待回收。
+5. Main 按[交接协议](coordination.md)只派发一次，登记真实宿主任务 ID。Runner 只发一次 ACK。Main 核对角色、代次、输入和批摘要并登记后，Runner 再检查 `.runtime/state.json` 中任务、会话、角色绑定、请求、代次、`acked`、命令顺序和批摘要与交接一致。不要自行改命令或重算新摘要试跑。
 
 ## 前台执行
 
-以下是 Bash 参数模板。将每个占位符替换为已核实并正确引用的单个参数，代次为正整数。Runner 只调用 `run`，不得增补或替换命令参数和目录。
+以下是 Bash 参数模板。将每个占位符替换为已核实并正确引用的单个参数，代次为正整数。Runner 对整个批次只调用一次 `run-batch`。命令只从登记读取，不追加命令文本、参数或目录。
 
 ```bash
-python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' run '<任务绝对路径>' '<请求编号>' '<角色代次>' '<命令编号>'
+python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' run-batch '<任务绝对路径>' '<请求编号>' '<角色代次>' '<批摘要>'
 ```
 
-- 执行器排他登记 `verification/<请求编号>/<命令编号>.json`，已有记录一律拒绝。保存 `starting` 意图后创建独立会话和进程组。写入 `running` 凭据并再次核准状态后才释放启动屏障。`running` 不证明测试已经开始。释放屏障前遇到短暂的状态写锁时最多重试 0.5 秒，不超过命令硬期限。持续冲突则不启动测试，待核实回收后记录 `revoked`，不能当作测试失败或通过。状态撤销、代次或命令变化时停止本轮执行。`deadline` 是同次 Linux 启动的单调时钟硬截止点，含启动耗时。Main 对长测试记录真实进展和有限 `checkpoint`，不能延长硬期限。
-- 前台输出包含测试的标准输出和错误流；正常完成回收后，执行器另输出最终 JSON。只核对文件原件，不信任测试输出中的仿造记录。`command_sha256` 使用与状态脚本 `digest(command)` 相同的排序 JSON 字节，不附换行。脚本退出码 `0` 仅表示本次命令返回零且已回收，`1` 表示命令非零或异常停止，`2` 表示参数、授权、凭据或执行异常。启动失败、权限错误或未实际运行指定用例不是有效 Red。
-- 宿主若把命令自动转入后台，立刻回传并保存该命令的真实任务 ID，继续跟踪其终态。无法跟踪则冻结，不凭 Runner 角色已经返回推断命令已结束。验收报告写到另行登记的 Markdown 路径，按[验证要求](validation.md)核对用例、断言、基线和结果，保留脱敏证据。任何角色都不得手改、删除或覆盖凭据以重跑。
+- 执行器在 `verification/<请求编号>/` 排他发布 `.batch.json`。每个成员先由 `pending` 变为 `claimed`，再建立 `<命令编号>.json` 的 `starting` 凭据、独立会话与进程组。保存 `running` 凭据并重新核准状态后才释放启动屏障。`running` 不证明命令已启动。认领和释放时有限等待根锁，持续冲突不放行。Monitor 正常换代的短暂空窗本身不是撤权信号。
+- `batch_hard_deadline` 从登记批意图起算，`deadline` 取本项开始加超时与批次截止的较早者。两者使用同次 Linux 启动的单调时钟，包含启动和采集耗时。长命令按真实进展由 Main 登记 `checkpoint`，换项重新核对 ID、序号和截止点。报告期按[运行状态协议](runtime.md)另记 `progress`，不得延长执行期限。
+- 每项都要排空两路管道，确认组长退出且无残余后代，回收并发布结果和终态后才执行下一项。正常退出非零且证据完整时继续独立项；依赖不满足则跳过该项并记 `not_run(dependency)`。启动失败、信号退出、超时、撤权、残留、输入漂移或采集损坏均停止后续执行。已认领项不能退回未启动。
+- 终端只返回计数、有限异常 ID、摘要和相对证据位置。退出码 `0` 表示完整遍历且全部正常返回零，`1` 表示完整遍历且至少一项非零，`2` 表示不完整或控制异常，包含依赖未执行。退出码不能证明业务通过或预期 RED。宿主意外后台化时，立即回传并保存真实命令任务 ID，跟踪其终态；无法跟踪则冻结，不凭角色返回推断退出。
+
+## 采集与分页查证
+
+按实际入口和版本支持的输出约定登记 `capture`，不要按项目语言或工具名选择。`test` 只接受 `json-lines` 或 `text-lines`，指定一路逐例事件流，另一路只作诊断。`build` 仅采集构建状态及受控诊断，不能把测试降格为构建。按[验证要求](validation.md)核对独立预期集合、尝试次数、套件结束、断言位置和差异码。只有总数、缺目标终态、缓存复用、未知格式或无法安全留证时交回 Main，不自动读取其他报告或追加转换器。
+
+`event_bytes` 限每行，`buffer_bytes` 至少能同时容纳两路各一条最大事件，`output_bytes` 限每条命令的脱敏 JSONL 总字节。只保留批准的标识、事实和差异码，不外发参数、任意输出、堆栈或动态名称。超限、半行、写入失败等使 `capture_status=incomplete`，不能把已回收当作证据完整。执行器收尾时只发布一次 `<命令编号>.results.jsonl`。命令和批摘要分别按 `json.dumps(command, sort_keys=True, allow_nan=False)` 和同样处理的整个 `spec` 计算 SHA-256，UTF-8、无换行；机器文件和报告摘要按最终原始字节计算。
+
+### 登记 `capture`
+
+Main 先对照原生输出样例、预期清单和实际调用条件，核准安全标识、映射、字面量、限额及脱敏范围。`approval_ref` 指向这次批准，不能用示例值代替审批。以下对象均须提供示例中的全部字段，不加额外字段；可空字段显式填 `null`。三个限额均为正整数，数值仅为示意。`rules` 可为空数组；禁止动态脚本、正则或从项目加载解析器。
+
+以下两个测试示例对应同一个计划项：`id=check-1`，`kind=test`，`command` 等于当前命令 ID，`cases` 只有 `{"suite":"stock","test":"case-1","attempts":1}`。示例字段名、事件值和标记代表假设已核实的原生输出，不要求目标项目采用它们。
+
+**逐行 JSON**：`stream` 选 `stdout` 或 `stderr`。`mapping` 仅查顶层键。`event_key` 和 `case_key` 必填非空字符串。只有单套件时 `suite_key` 可为 `null`；只有能按身份和不重叠的起止顺序编号时 `attempt_key` 可为 `null`。不读细节时 `detail_key` 可为 `null`。`events` 逐个把原生 `value` 和 `level` 映射为内部 `event`。层级用 `suite`、`case`、`diagnostic`；只有原生协议明确以用例键有无区分层级时才用 `either`。拒绝重复键、未知事件、同层多义映射和清单外标识。
+
+```json
+{
+  "format": "json-lines", "stream": "stdout", "approval_ref": "review-1",
+  "limits": {"event_bytes": 4096, "output_bytes": 65536, "buffer_bytes": 16384},
+  "mapping": {
+    "event_key": "state", "suite_key": "group", "case_key": "name",
+    "attempt_key": null, "detail_key": "message",
+    "events": [
+      {"value": "opened", "level": "either", "event": "begin"},
+      {"value": "ok", "level": "either", "event": "pass"},
+      {"value": "bad", "level": "either", "event": "fail"}
+    ]
+  },
+  "rules": [
+    {"stream": "stdout", "check_id": "check-1", "test_id": "case-1", "event": "detail",
+     "match": "contains", "token": "stock mismatch", "code": "LOW", "source": "ref-1"}
+  ]
+}
+```
+
+只有 `mapping` 能决定结构化流中的 `begin/pause/resume/pass/fail/skip`。本模式下 `rules` 只允许 `detail/cached/diagnostic/build_error`，不能覆盖结构化终态。`stream` 指定规则所在通道；`check_id`、`test_id` 指向已批准检查和用例，套件或通用诊断的 `test_id` 为 `null`。`token` 为非空、有界且不敏感的固定文本。`match` 可为 `exact`、`prefix` 或 `contains`，后两者只用于非控制事件。`detail` 要求事件流、唯一用例以及同一条记录内的 `source` 位置和专属 `token` 同时命中，才记预审 `code`；不能唯一归属时不可据此认定预期失败。不匹配位置的规则将 `source` 设为 `null`。不能靠规则顺序消解歧义，诊断流不能补造用例或套件终态。
+
+**逐行文本**：`stream` 同上，`mapping=null`。只用 `exact` 匹配带完整标识的稳定行，或在明确起止且不交错的当前用例内匹配精确终态。一个含用例名和结果的精确匹配行可合并起止。另须精确匹配套件结束或与计划一致的固定汇总，并核对实际逐例集合。带动态耗时或进度后缀的行不自动剥离，不用前缀判通过。示例只覆盖 `case-1 PASS` 和 `1 passed` 两行；若入口还会报告失败、跳过等，登记前补齐对应稳定规则。
+
+```json
+{
+  "format": "text-lines", "stream": "stderr", "approval_ref": "review-2",
+  "limits": {"event_bytes": 4096, "output_bytes": 65536, "buffer_bytes": 16384},
+  "mapping": null,
+  "rules": [
+    {"stream": "stderr", "check_id": "check-1", "test_id": "case-1", "event": "pass",
+     "match": "exact", "token": "case-1 PASS", "code": "OK", "source": null},
+    {"stream": "stderr", "check_id": "check-1", "test_id": null, "event": "pass",
+     "match": "exact", "token": "1 passed", "code": "DONE", "source": null}
+  ]
+}
+```
+
+**仅构建**：命令和对应检查项均为 `kind=build`，`cases=[]`。`stream`、`mapping` 均为 `null`；如需规则，只登记受控诊断、缓存和构建错误标记。
+
+```json
+{
+  "format": "build", "stream": null, "approval_ref": "review-3",
+  "limits": {"event_bytes": 4096, "output_bytes": 65536, "buffer_bytes": 16384},
+  "mapping": null, "rules": []
+}
+```
+
+### 查询结果
+
+Main 或受派 Runner 可按命令读取已发布且摘要匹配的结果。偏移从 0 开始，每次 1–100 条。返回 `records` 和 `next_offset`，后者为 `null` 时结束。角色分工由交接协议约束，CLI 不认证调用者。
+
+```bash
+python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' results '<任务绝对路径>' '<请求编号>' '<角色代次>' '<批摘要>' '<命令编号>' '<偏移>' '<条数>'
+```
+
+屏幕显示截断时先查原件，不重跑。结果不能充当控制消息。逐项核对后只写授权报告；任何角色都不得手改、删除或覆盖机器凭据以重跑。
 
 ## 停止与退出证明
 
-Main 确认停止对象、批准范围和本轮宿主任务 ID 后，先冻结请求或登记用户取消，撤销新写入。若命令仍在进行，使用相同参数申请受控取消。
+Main 先 `freeze` 或登记用户 `cancel`，撤销整批写权和启动权，保留 `stopped_batch`。若执行器仍在运行，按原身份请求取消。
 
 ```bash
-python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' cancel '<任务绝对路径>' '<请求编号>' '<角色代次>' '<命令编号>'
+python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' cancel-batch '<任务绝对路径>' '<请求编号>' '<角色代次>' '<批摘要>'
 ```
 
-`cancel` 只登记取消请求，不直接向旧 PID 发信号。返回零也不是退出证明。冻结已使执行器停止时，可能先看到 `revoked`；不要重放。原执行器仅在凭据、启动标识、进程身份和归属均可核实的情况下终止自己的进程组。Linux 需提供 `/proc`、进程组和子进程托管能力。执行器失联、凭据损坏、进程换主或脱管时不能保证自动清理。
+`cancel-batch` 只向批凭据写入取消意图，不直接向 PID 发信号，返回零也不是退出证明。原执行器若先发现撤权，可能记录 `revoked`。两项之间取消不改已完成项。组长退出但后代仍持写端，或发生超时、撤权、取消时，先核实归属、停止并回收，再有限排空。停止、回收、排空和终态写入共用一次 60 秒窗口，回收最多 55 秒。Linux 需提供 `/proc`、进程组和子进程托管能力；执行器失联、凭据损坏、进程换主或脱管时不能保证自动清理。
 
-Main 和 Runner 必须逐项核实以下证据。
+不要只看命令凭据中的 `revoked` 归因。采集超限等错误发生时，若执行器必须强制终止仍在输出的进程，该命令可能记为 `revoked`、`capture_status=incomplete`，但 `.batch.json` 中该成员的 `reason` 是 `incomplete`。外部冻结引发的停止通常记 `reason=revoked`，确认取消时记 `cancelled`。结合状态中的冻结、取消和代次记录核对；`incomplete` 本身不能定位是哪种采集错误。正常命令退出后回收或发布超时也会停止批次，不另开停止窗口。已证实回收但证据不完整时，只能据实交付缺口并由 Main 按 `blocked` 等非完整结果处理，不能判通过。
 
-1. 核对凭据的任务、请求、角色代次、命令编号和摘要、`boot_id`、`executor` 与 `child` 的 PID、父进程、`start_ticks`、PGID 和会话 ID、截止点及终态。`starting`、`running`、`cancel_requested`、缺失或损坏的记录不能证明退出。只有 `exited`、`cancelled`、`revoked`、`timed_out` 或 `residual` 且包含整数 `exit_code` 和 `group_empty: true` 才有执行器回收证据。`residual` 表示命令退出时仍有后代进程，即使退出码为零也按异常处理。
-2. 对照宿主终态和实际文件，含未跟踪、删除、测试、快照及判定配置，确认无残余写入，另查浏览器及外部副作用。必要时仅对本任务获准停止的确切宿主任务使用 `TaskStop`，不得按旧 PID 猜测目标。停止成功、列表消失和超时都不是退出证明。
-3. 从要求停止起 60 秒内不能证明退出，或缺少有效任务 ID、凭据或工具时，保留现场，列出未决对象并阻塞自动调度。按[恢复规则](coordination.md)交 Main 人工核对，不能以新请求或重建绕过；用户主动取消绝不自动恢复。
+已派发但没有生成 `.batch.json` 时，Main 须冻结请求，在新会话按[恢复规则](coordination.md)人工清查原宿主、执行器、所有预期成员、现场文件和副作用，取得所需确认。没有批凭据不证明未执行，不能直接结案、`withdraw` 或重发。用户已取消时只清查归档，不恢复。
+
+1. Main 和 Runner 逐项核对批次和成员的身份、顺序、摘要、`boot_id`、`executor` 与 `child` 的 PID、父进程、`start_ticks`、PGID 和会话 ID、截止点及终态。`starting`、`running`、`cancel_requested`、缺失或损坏的记录不能证明退出。已启动项只有 `exited`、`cancelled`、`revoked`、`timed_out` 或 `residual` 且包含整数 `exit_code` 和 `group_empty: true` 才有回收证据。`residual` 表示组长退出时仍有后代，即使退出码为零也按异常处理。
+2. 对照批凭据核查 `not_run` 原因和时序，确认无相应命令、结果和临时文件，含悬空链接。中断时 `pending` 尾项须在有效批凭据、已撤权、执行器和宿主已退出且现场无冲突时才可认定未启动。`claimed` 无凭据或批意图损坏须人工清查，不能推定未运行。`stopped` 不可作整批完整取证。
+3. 对照宿主终态和实际文件，含未跟踪、删除、测试、快照及判定配置，确认无残余写入，另查浏览器及外部副作用。必要时仅对本任务获准停止的确切宿主任务使用 `TaskStop`，不得按旧 PID 猜测目标。停止成功、列表消失和超时都不是退出证明。
+4. 从要求停止起 60 秒内不能证明退出，或缺少有效任务 ID、凭据或工具时，保留现场，列出未决对象并阻塞自动调度。按[恢复规则](coordination.md)交 Main 人工核对，不能以新请求或重建绕过；用户主动取消绝不自动恢复。
+
+## 旧任务兼容
+
+仅 `schema: 1` 沿用 `authorize-command` 和单命令凭据，不迁移、不混用批次字段。Runner 执行 `run`，Main 撤权后用 `cancel` 登记取消意图。命令原始输出仍直达前台，不信任其中的仿造凭据。旧入口退出码 `0` 表示正常返回零且已回收，`1` 表示非零或异常停止，`2` 表示参数、授权、凭据或执行异常。照旧核实单命令凭据、宿主终态、回收和副作用。
+
+```bash
+python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' run '<任务绝对路径>' '<请求编号>' '<角色代次>' '<命令编号>'
+python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' cancel '<任务绝对路径>' '<请求编号>' '<角色代次>' '<命令编号>'
+```

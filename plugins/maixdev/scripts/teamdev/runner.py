@@ -1,9 +1,11 @@
-"""Run one registered foreground command in a private Linux session."""
+"""Supervise registered foreground commands in private Linux sessions."""
 
 import argparse
 import ctypes
 import fcntl
 import hashlib
+import importlib.util
+import select
 import json
 import math
 import os
@@ -15,7 +17,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 
 
 ROLE = "maixdev:teamdev-test-runner"
@@ -32,9 +34,14 @@ os.close(int(sys.argv[2]))
 if os.read(int(sys.argv[1]), 1) != b'!' or time.monotonic() >= float(sys.argv[3]):
     sys.exit(125)
 os.close(int(sys.argv[1]))
+error_fd = int(sys.argv[4])
+if error_fd >= 0:
+    os.set_inheritable(error_fd, False)
 try:
-    os.execvp(sys.argv[4], sys.argv[4:])
+    os.execvp(sys.argv[5], sys.argv[5:])
 except OSError:
+    if error_fd >= 0:
+        os.write(error_fd, b'!')
     sys.exit(126)
 """
 
@@ -77,13 +84,34 @@ def unique(items):
     return result
 
 
-def read_json(parent, name):
+def marker(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+@contextmanager
+def regular(parent, name, private=False):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe record")
-        obj = json.load(stream, object_pairs_hook=unique)
+        if private:
+            require(stat.S_IMODE(info.st_mode) == 0o600, "unsafe record permissions")
+        yield stream
+        if private:
+            require(marker(info) == at(parent, name), "record replaced during read")
+
+
+def at(parent, name):
+    return marker(os.stat(name, dir_fd=parent, follow_symlinks=False))
+
+
+def read_json(parent, name, private=False):
+    with regular(parent, name, private) as stream:
+        raw = stream.read()
+        obj = json.loads(raw, object_pairs_hook=unique)
         require(isinstance(obj, dict), "invalid record")
+        if private:
+            require(raw == encode(obj), "noncanonical receipt")
         return obj
 
 
@@ -95,7 +123,8 @@ def authorized(args):
     with directory(args.task + "/.runtime") as runtime:
         state = read_json(runtime, "state.json")
     checksum = state.pop("checksum")
-    require(state["schema"] == 1 and hashlib.sha256(encode(state)).hexdigest() == checksum
+    require(type(state["schema"]) is int and state["schema"] == 1
+            and hashlib.sha256(encode(state)).hexdigest() == checksum
             and state["task_dir"] == args.task and state["boot_id"] == args.boot_id
             and state["updated"] <= time.monotonic(), "invalid task state")
     for key, path in (("task", args.task), ("workspace", state["workspace"]), ("data", state["data_root"])):
@@ -103,7 +132,8 @@ def authorized(args):
             info = os.fstat(fd)
             require([info.st_dev, info.st_ino] == state[key + "_identity"], "directory identity changed")
     pending = state["pending"][args.request]
-    require(pending["role"] == ROLE and pending["acked"] is True and not pending.get("frozen")
+    require(not {"batch", "stopped_batch", "batch_sha256", "interaction"}.intersection(pending)
+            and pending["role"] == ROLE and pending["acked"] is True and not pending.get("frozen")
             and pending["mode"] == "work" and pending["agent_id"] == state["roles"][ROLE]
             and pending["phase"] == state["phase"] in ("baseline", "red", "verify", "final")
             and type(pending["generation"]) is int
@@ -181,13 +211,20 @@ class Receipt:
                 os.unlink(temp, dir_fd=self.fd)
         os.fsync(self.fd)
         self.record = record
+        if self.key["version"] == 2:
+            self.stamp = at(self.fd, self.name)
 
     def refresh(self):
-        actual = read_json(self.fd, self.name)
+        private = self.key["version"] == 2
+        actual = read_json(self.fd, self.name, private)
         expected = self.record.copy()
-        if actual.get("cancel_requested") is True:
+        if actual.get("cancel_requested") is True and (not private or self.name == ".batch.json"):
             expected["cancel_requested"] = True
         require(encode(actual) == encode(expected), "receipt changed")
+        if private:
+            stamp = at(self.fd, self.name)
+            require(stamp == self.stamp or actual != self.record, "receipt identity changed")
+            self.stamp = stamp
         self.record = actual
 
     def cancel(self):
@@ -239,9 +276,10 @@ def stop(receipt, pid):
             os.killpg(pid, signal.SIGKILL)
 
 
-def reap(proc):
-    until = time.monotonic() + STOP_LIMIT
-    proc.wait(timeout=STOP_LIMIT)
+def reap(proc, until=None):
+    if until is None:
+        until = time.monotonic() + STOP_LIMIT
+    proc.wait(timeout=max(0, until - time.monotonic()))
     # As subreaper we inherit even orphaned grandchildren. ECHILD proves there
     # are no remaining descendants without probing a possibly recycled PGID.
     while True:
@@ -249,9 +287,10 @@ def reap(proc):
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             return
-        require(time.monotonic() < until, "unconfirmed descendant exit")
+        if time.monotonic() >= until:
+            raise subprocess.TimeoutExpired("descendant cleanup", STOP_LIMIT)
         if not pid:
-            time.sleep(POLL)
+            time.sleep(max(0, min(POLL, until - time.monotonic())))
 
 
 def lock_before_release(root, deadline):
@@ -326,7 +365,7 @@ def run(args, receipt, command, cwd):
     try:
         proc = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", GATE, str(gate), str(cwd),
-             str(receipt.record["deadline"]), *command["argv"]],
+             str(receipt.record["deadline"]), "-1", *command["argv"]],
             cwd=f"/proc/self/fd/{cwd}", pass_fds=(gate, cwd),
             stdin=subprocess.DEVNULL, start_new_session=True,
         )
@@ -341,19 +380,657 @@ def run(args, receipt, command, cwd):
             proc.wait(timeout=1)
 
 
+# Schema 2. Authorization is state-owned; receipts never provide commands.
+SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+SPEC_FIELDS = set("version task_id task_dir session_id session_generation request_id agent_id generation "
+                  "boot_id phase phase_revision scope unit input_id input_stamp plan_sha256 checks commands "
+                  "batch_budget host_timeout stop_method effects_ref report".split())
+BATCH_FIELDS = set("version task request_id generation boot_id batch_sha256 executor started_at "
+                   "batch_hard_deadline cancel_requested status members finished_at reason".split())
+MEMBER_FIELDS = set("version task request_id generation boot_id batch_sha256 command_id command_sha256 "
+                    "ordinal executor child deadline status cancel_requested exit_code group_empty finished_at "
+                    "format result_sha256 capture_status".split())
+INVALID = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, OverflowError)
+
+
+def digest(value):
+    return hashlib.sha256(encode(value)).hexdigest()
+
+
+def text(value):
+    return isinstance(value, str) and value.strip() and "\0" not in value
+
+
+def positive(value):
+    return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+
+def check_dir(fd, expected):
+    info = os.fstat(fd)
+    require(encode([info.st_dev, info.st_ino]) == encode(expected), "directory identity changed")
+
+
+def load_results():
+    path = Path(__file__).resolve().with_name("results.py")
+    require(path.is_file() and not path.is_symlink(), "missing trusted collector")
+    spec = importlib.util.spec_from_file_location("teamdev_results", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def registration(args):
+    # Read and hash potentially large records BEFORE taking the shared root lock.
+    with directory(args.task + "/.runtime") as runtime:
+        stamp = at(runtime, "state.json")
+        state = read_json(runtime, "state.json")
+    checksum = state.pop("checksum")
+    require(type(state["schema"]) is int and state["schema"] == 2 and digest(state) == checksum
+            and state["task_dir"] == args.task, "invalid task state")
+    history = args.action == "results" and args.request not in state["pending"]
+    q = state["history" if history else "pending"][args.request]
+    frozen = bool(q.get("frozen"))
+    spec = q["stopped_batch" if frozen else "batch"]
+    require(set(spec) == SPEC_FIELDS and type(spec["version"]) is int and spec["version"] == 2
+            and digest(spec) == args.command == q["batch_sha256"]
+            and not ({"command", "stopped_command", "interaction", "batch" if frozen else "stopped_batch"} & q.keys())
+            and q["role"] == ROLE and q["mode"] == "work" and q["acked"] is True
+            and positive(q["dispatched"]) and positive(q["ack_time"]) and q["dispatched"] <= q["ack_time"]
+            and text(q["task_id"])
+            and all(text(spec[k]) for k in ("task_id", "session_id", "agent_id", "input_id", "boot_id",
+                                             "stop_method", "effects_ref"))
+            and all(type(spec[k]) is int and spec[k] > 0 for k in ("generation", "session_generation", "phase_revision"))
+            and spec["generation"] == args.generation and spec["request_id"] == args.request
+            and spec["task_id"] == state["task_id"] and spec["task_dir"] == args.task
+            and all(encode(q[k]) == encode(spec[k]) for k in (
+                "session_id", "generation", "agent_id", "phase", "unit", "input_id", "scope", "phase_revision",
+                "checks", "report", "plan_sha256", "input_stamp"))
+            and spec["report"] == f"{args.task}/verification/{args.request}/{spec['phase']}.md"
+            and list(q["files"]) == [spec["report"]], "invalid batch binding")
+    with directory(args.task) as task:
+        check_dir(task, state["task_identity"])
+    if args.action == "results":
+        return state, spec, stamp
+    require((args.action == "cancel-batch") == frozen
+            and state["boot_id"] == args.boot_id and state["updated"] <= time.monotonic()
+            and all(encode(state[k]) == encode(spec[k]) for k in ("boot_id", "session_id", "session_generation",
+                                                                 "phase_revision", "scope", "unit"))
+            and spec["phase"] in ("baseline", "red", "verify", "final")
+            and (state["phase"] == spec["phase"] or (frozen and state["phase"] == "cancelled"))
+            and (spec["scope"] == "project" and spec["unit"] is None if spec["phase"] in ("baseline", "final")
+                 else spec["scope"] == "unit" and text(spec["unit"]))
+            and spec["agent_id"] == state["roles"][ROLE]
+            and encode(spec["generation"]) == encode(state["generations"][ROLE])
+            and spec["plan_sha256"] == digest(state["plan"])
+            and spec["input_id"] == state["plan"]["input_id"]
+            and spec["input_stamp"] == digest(state["plan"]["files"]), "stale batch authorization")
+    with directory(state["workspace"]) as workspace:
+        check_dir(workspace, state["workspace_identity"])
+    return state, spec, stamp
+
+
+def ownership(state, root):
+    check_dir(root, state["data_identity"])
+    owner = {k: state[k] for k in ("schema", "task_dir", "task_id", "session_id", "session_generation", "workspace")}
+    for key in ("task_dir", "workspace", "session_id"):
+        name = key + "-" + digest(owner[key]) + ".json"
+        require(encode(read_json(root, name)) == encode(owner), "registration changed")
+
+
+def validate_commands(spec, state, results):
+    require(positive(spec["batch_budget"]) and positive(spec["host_timeout"])
+            and spec["host_timeout"] - spec["batch_budget"] >= 65
+            and isinstance(spec["commands"], list) and spec["commands"]
+            and isinstance(spec["checks"], list) and spec["checks"]
+            and all(text(cid) for cid in spec["checks"]) and len(set(spec["checks"])) == len(spec["checks"]),
+            "invalid budget or checks")
+    plan = state["plan"]
+    by_id = {check["id"]: check for check in plan["checks"]}
+    require(len(by_id) == len(plan["checks"]) and plan["files"] and text(plan["conditions"]), "invalid plan")
+    checks = [by_id[cid] for cid in spec["checks"]]
+    commands = {}
+    for command in spec["commands"]:
+        cid, argv, deps = command["id"], command["argv"], command["requires"]
+        cwd = Path(command["cwd"])
+        require(set(command) == {"id", "argv", "cwd", "timeout", "requires", "kind", "capture"}
+                and re.fullmatch(SEGMENT, cid) and cid not in commands
+                and command["kind"] in ("test", "build") and positive(command["timeout"])
+                and isinstance(argv, list) and argv and all(text(arg) for arg in argv)
+                and isinstance(deps, list) and len(deps) == len(set(deps)) and all(dep in commands for dep in deps)
+                and Path(state["workspace"]) in (cwd, *cwd.parents), "invalid command")
+        with directory(command["cwd"]) as fd:
+            check_dir(fd, plan["dirs"][command["cwd"]])
+        selected = [check for check in plan["checks"] if check["command"] == cid]
+        require(selected and all(check["kind"] == command["kind"] and check["id"] in spec["checks"]
+                                 for check in selected), "check mismatch")
+        results.validate_capture(command, selected)
+        commands[cid] = selected
+    require(all(check["command"] in commands or (check["command"] is None and check["kind"] == "browser")
+                for check in checks), "unknown check command")
+    return commands
+
+
+def inputs(files, hash_content=False):
+    stamps = {}
+    for raw, expected in files.items():
+        path = Path(raw)
+        require(str(path) == raw and path.name not in ("", ".."), "invalid input path")
+        try:
+            with directory(str(path.parent)) as parent:
+                stamp = at(parent, path.name)
+                require(expected is not None, "unexpected input")
+                if hash_content:
+                    checksum = hashlib.sha256()
+                    with regular(parent, path.name) as stream:
+                        for chunk in iter(lambda: stream.read(131072), b""):
+                            checksum.update(chunk)
+                    require(checksum.hexdigest() == expected and stamp == at(parent, path.name), "input changed")
+        except FileNotFoundError:
+            require(expected is None, "missing input")
+            stamp = None
+        stamps[raw] = stamp
+    return stamps
+
+
+def batch_key(args, spec):
+    return dict(version=2, task=args.task, request_id=args.request, generation=args.generation,
+                boot_id=spec["boot_id"], batch_sha256=args.command)
+
+
+def member_key(key, cmd, ordinal):
+    return dict(key, command_id=cmd["id"], ordinal=ordinal, command_sha256=digest(cmd),
+                format=cmd["capture"]["format"])
+
+
+class Batch(Receipt):
+    def __init__(self, args, fd, state, spec, stamp):
+        super().__init__(args, fd)
+        self.args, self.state, self.spec, self.state_stamp = args, state, spec, stamp
+        self.name = ".batch.json"
+        self.key = batch_key(args, spec)
+        self.published = {}
+        self.stop_by = None
+
+    def members(self, ordinal, status, reason=None, checksum=None):
+        members = self.record["members"].copy()
+        members[ordinal - 1] = dict(members[ordinal - 1], status=status, reason=reason, receipt_sha256=checksum)
+        return members
+
+    def check_entries(self, *active):
+        # Directory entries include dangling links. Conflicts require manual
+        # reconciliation, not a synthetic not_run certificate for the tail.
+        require(stat.S_IMODE(os.fstat(self.fd).st_mode) == 0o700
+                and set(os.listdir(self.fd)) == {self.name, *self.published, *active}, "unexpected evidence")
+
+    def check_prefix(self):
+        for name, stamp in self.published.items():
+            require(at(self.fd, name) == stamp, "committed evidence changed")
+
+    def check_state(self, runtime):
+        if self.state_stamp == at(runtime, "state.json"):
+            return
+        state, _, stamp = registration(self.args)
+        require(state["revision"] >= self.state["revision"]
+                and all(state[key] == self.state[key] for key in ("workspace", "workspace_identity", "data_root",
+                                                                  "data_identity", "task_identity"))
+                and state["pending"][self.args.request]["task_id"] == self.state["pending"][self.args.request]["task_id"],
+                "owner changed")
+        self.state, self.state_stamp = state, stamp
+
+    def reason(self, deadline):
+        if INTERRUPTED or self.record and self.record["cancel_requested"]:
+            return "cancelled"
+        if time.monotonic() >= deadline:
+            return "timed_out"
+        return None
+
+    def guard(self, deadline, commit=None, cmd=None, cwd=None):
+        # With the evidence lock held, serialize only the commit with revocation.
+        # Retry a concurrent monitor revision; readiness itself is not authority.
+        with self.lock():
+            if self.record:
+                self.refresh()
+            reason = self.reason(deadline)
+            if reason:
+                return reason
+            until = min(deadline, time.monotonic() + 0.5)
+            try:
+                with directory(self.args.task + "/.runtime") as runtime:
+                    while True:
+                        self.check_state(runtime)
+                        if commit is None:
+                            with directory(self.state["data_root"]) as root:
+                                ownership(self.state, root)
+                            if cmd:
+                                with directory(cmd["cwd"]) as current:
+                                    require(os.path.sameopenfile(cwd, current), "cwd changed")
+                            return self.reason(deadline)
+                        with directory(self.state["data_root"]) as root:
+                            if not lock_before_release(root, until):
+                                return self.reason(deadline) or "revoked"
+                            if self.state_stamp != at(runtime, "state.json"):
+                                continue
+                            ownership(self.state, root)
+                            self.check_prefix()
+                            require(inputs(self.files) == self.input_stamps, "inputs changed")
+                            if cmd:
+                                with directory(cmd["cwd"]) as current:
+                                    check_dir(current, self.state["plan"]["dirs"][cmd["cwd"]])
+                                    require(os.path.sameopenfile(cwd, current), "cwd changed")
+                            reason = self.reason(deadline)
+                            if reason:
+                                return reason
+                            commit()
+                            return None
+            except INVALID:
+                return "revoked"
+        return None
+
+    def start(self):
+        self.files = self.state["plan"]["files"]
+        self.input_stamps = inputs(self.files, True)
+
+        def publish():
+            require(not os.listdir(self.fd), "existing evidence")
+            started = time.monotonic()
+            members = [dict(id=c["id"], status="pending", receipt_sha256=None, reason=None)
+                       for c in self.spec["commands"]]
+            self.save(status="running", executor=identity(os.getpid()), started_at=started,
+                      batch_hard_deadline=started + self.spec["batch_budget"], cancel_requested=False,
+                      members=members, finished_at=None, reason=None)
+
+        require(self.guard(math.inf, publish) is None, "batch not authorized")
+        self.deadline = self.record["batch_hard_deadline"]
+
+    def stop_window(self, deadline):
+        # Recovery, drain and publication share one allowance, including a
+        # timeout first observed after the child has already exited.
+        if self.stop_by is None:
+            self.stop_by = min(deadline, time.monotonic()) + 60
+        return self.stop_by
+
+    def close_batch(self, reason):
+        with self.lock():
+            self.refresh()
+            self.check_prefix()
+            self.check_entries()
+            reason = self.reason(self.deadline) or reason
+            members = [dict(m, status="not_run", reason=reason) if m["status"] == "pending" else m
+                       for m in self.record["members"]]
+            require(not self.stop_by or time.monotonic() < self.stop_by, "stop window expired")
+            self.save(status="stopped" if reason else "finished", reason=reason,
+                      members=members, finished_at=time.monotonic())
+
+    def execute(self, results, checks):
+        self.start()
+        passed, failed, skipped = set(), [], []
+        reason = None
+        for ordinal, cmd in enumerate(self.spec["commands"], 1):
+            cid = cmd["id"]
+            skip = not passed.issuperset(cmd["requires"])
+            with ExitStack() as stack:
+                try:
+                    cwd = stack.enter_context(directory(cmd["cwd"]))
+                except INVALID:
+                    reason = "revoked"
+                    break
+
+                def claim():
+                    self.check_entries()
+                    status = "not_run" if skip else "claimed"
+                    self.save(members=self.members(ordinal, status, "dependency" if skip else None))
+
+                started = time.monotonic()
+                reason = self.guard(self.deadline, claim, cmd, cwd)
+                if reason:
+                    break
+                if skip:
+                    skipped.append(cid)
+                    continue
+                receipt = Receipt(self.args, self.fd)
+                receipt.key = member_key(self.key, cmd, ordinal)
+                receipt.name = cid + ".json"
+                deadline = min(self.deadline, started + cmd["timeout"])
+                with receipt.lock():
+                    receipt.save(status="starting", executor=self.record["executor"], deadline=deadline,
+                                 child=None, exit_code=None, group_empty=None, finished_at=None,
+                                 cancel_requested=False, result_sha256=None, capture_status="pending")
+                reason = run_member(self, receipt, cmd, cwd, results, checks[cid])
+                with self.lock():
+                    self.refresh()
+                    receipt.refresh()
+                    record = receipt.record
+                    self.published[receipt.name] = receipt.stamp
+                    self.save(members=self.members(ordinal, record["status"], reason, digest(record)))
+                if reason:
+                    break
+                if record["exit_code"] == 0:
+                    passed.add(cid)
+                else:
+                    failed.append(cid)
+        if not reason:
+            try:
+                require(inputs(self.files, True) == self.input_stamps, "input drift")
+                reason = self.guard(self.deadline)
+            except INVALID:
+                reason = "incomplete"
+        self.close_batch(reason or ("dependency" if skipped else None))
+        abnormal = failed + [m["id"] for m in self.record["members"] if m["reason"]]
+        print(json.dumps(dict(total=len(self.spec["commands"]), zero=len(passed), nonzero=len(failed),
+                              abnormal=len(abnormal), ids=abnormal[:20], batch_sha256=self.args.command,
+                              receipt_sha256=digest(self.record), path=f"verification/{self.args.request}/.batch.json")))
+        return 2 if self.record["status"] == "stopped" else int(bool(failed))
+
+
+class Output:
+    """Charge and hash only approved, encoded facts, never project bytes."""
+    def __init__(self, stack, batch, cmd, results, checks):
+        self.batch = batch
+        self.name = cmd["id"] + ".results.jsonl"
+        self.temp = "." + self.name + "-" + secrets.token_hex(16)
+        fd = os.open(self.temp, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=batch.fd)
+        self.stream = stack.enter_context(os.fdopen(fd, "w+b", buffering=0))
+        self.checksum = hashlib.sha256()
+        limits = cmd["capture"]["limits"]
+        self.available = limits["output_bytes"]
+        self.chunk = min(8192, limits["event_bytes"])
+        self.collector = results.Collector(cmd, checks, self.emit)
+
+    def emit(self, row):
+        line = encode(row) + b"\n"
+        require(len(line) <= self.available, "result limit exceeded")
+        require(self.stream.write(line) == len(line), "incomplete result write")
+        self.checksum.update(line)
+        self.available -= len(line)
+
+    def discard_unpublished(self, stamp):
+        # A collision or a changed directory entry is evidence, not garbage.
+        # Only unlink the private inode still pinned by this writer's open fd.
+        with self.batch.lock():
+            parent = self.batch.fd
+            names = os.listdir(parent)
+            if self.name in names or self.temp not in names:
+                return
+            info = os.fstat(self.stream.fileno())
+            if (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                    and info.st_nlink == 1 and marker(info) == stamp == at(parent, self.temp)):
+                os.unlink(self.temp, dir_fd=parent)
+                os.fsync(parent)
+
+    def publish(self, deadline):
+        fd = self.stream.fileno()
+        os.fsync(fd)
+        self.stream.seek(0)
+        actual = hashlib.sha256()
+        for data in iter(lambda: self.stream.read(131072), b""):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("result verification timed out")
+            actual.update(data)
+        info = os.fstat(fd)
+        require(info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+                and actual.digest() == self.checksum.digest(), "result changed")
+        with self.batch.lock():
+            parent = self.batch.fd
+            require(marker(info) == at(parent, self.temp), "result replaced")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("result publication timed out")
+            os.link(self.temp, self.name, src_dir_fd=parent, dst_dir_fd=parent)
+            os.unlink(self.temp, dir_fd=parent)
+            self.batch.published[self.name] = at(parent, self.name)
+            os.fsync(parent)
+        return actual.hexdigest()
+
+
+def pump(streams, output, timeout):
+    # One bounded read per ready channel prevents either writer starving control.
+    for stream in select.select(list(streams), [], [], max(0, timeout))[0]:
+        try:
+            data = os.read(stream.fileno(), output.chunk if output else 8192)
+        except BlockingIOError:
+            continue
+        if not data:
+            del streams[stream]
+        elif output:
+            output.collector.feed(streams[stream], data)
+
+
+def watch(batch, receipt, proc, streams, output, cmd, cwd):
+    deadline = receipt.record["deadline"]
+    poll_at = 0
+    while True:
+        now = time.monotonic()
+        if now >= poll_at or now >= deadline or INTERRUPTED:
+            reason = batch.guard(deadline, cmd=cmd, cwd=cwd)
+            if reason:
+                return reason
+            with receipt.lock():
+                receipt.refresh()
+            poll_at = time.monotonic() + POLL
+        if finished(proc.pid):
+            if adopted(proc.pid):
+                return "residual"
+            if not streams:
+                return None
+        pump(streams, output, min(deadline, poll_at) - time.monotonic())
+
+
+def stop_member(batch, receipt, proc, streams, released):
+    stop_by = batch.stop_window(receipt.record["deadline"])
+    if released and proc.returncode is None:
+        stop(receipt, proc.pid)
+    reap(proc, stop_by - (60 - STOP_LIMIT))
+    # A failed parser cannot be reused; discard the bounded tail after shutdown.
+    while streams and time.monotonic() < batch.stop_by - 1:
+        pump(streams, None, POLL)
+
+
+def run_member(batch, receipt, cmd, cwd, results, checks):
+    deadline = receipt.record["deadline"]
+    with ExitStack() as stack:
+        output = Output(stack, batch, cmd, results, checks)
+        gate, release = os.pipe()
+        pipe = stack.enter_context(os.fdopen(release, "wb", buffering=0))
+        read_error, write_error = os.pipe()
+        errors = stack.enter_context(os.fdopen(read_error, "rb", buffering=0))
+        try:
+            # A dedicated close-on-exec pipe distinguishes exec failure from a
+            # legitimately nonzero command, including a real exit code of 126.
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", GATE, str(gate), str(cwd),
+                 str(deadline), str(write_error), *cmd["argv"]],
+                cwd=f"/proc/self/fd/{cwd}", pass_fds=(gate, cwd, write_error),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True, bufsize=0)
+        finally:
+            os.close(gate)
+            os.close(write_error)
+        streams = {proc.stdout: "stdout", proc.stderr: "stderr"}
+        released = False
+        try:
+            for stream in streams:
+                stack.enter_context(stream)
+                os.set_blocking(stream.fileno(), False)
+            with receipt.lock():
+                child = identity(proc.pid)
+                require(child["pgid"] == child["sid"] == proc.pid and child["ppid"] == os.getpid(),
+                        "missing private session")
+                receipt.save(status="running", child=child)
+
+            def release_gate():
+                nonlocal released
+                receipt.refresh()
+                batch.check_entries(receipt.name, output.temp)
+                require(not finished(proc.pid) and time.monotonic() < deadline, "gate expired")
+                released = pipe.write(b"!") == 1
+                require(released, "gate closed")
+
+            reason = batch.guard(deadline, release_gate, cmd, cwd)
+            if not reason:
+                reason = watch(batch, receipt, proc, streams, output, cmd, cwd)
+        except INVALID:
+            reason = "incomplete"
+        finally:
+            pipe.close()
+        if not reason:
+            try:
+                reap(proc, deadline)
+            except subprocess.TimeoutExpired:
+                # watch() already observed leader exit and EOF. Reap may even
+                # have consumed the leader, so never signal this PID again.
+                reason = "timed_out"
+                released = False
+        if reason:
+            stop_member(batch, receipt, proc, streams, released)
+        status = reason or "exited"
+        if status == "incomplete":
+            status = "exited" if proc.returncode >= 0 else "revoked"
+        result_hash = None
+        if not reason:
+            try:
+                require(not errors.read(1) and proc.returncode >= 0, "abnormal command exit")
+                output.collector.finish(proc.returncode)
+            except INVALID:
+                reason = "incomplete"
+        if reason:
+            batch.stop_window(deadline)
+        stamp = marker(os.fstat(output.stream.fileno()))
+        try:
+            result_hash = output.publish(batch.stop_by or deadline)
+        except OSError as error:
+            reason = reason or ("timed_out" if isinstance(error, TimeoutError) or time.monotonic() >= deadline
+                                else "incomplete")
+            batch.stop_window(deadline)
+            output.discard_unpublished(stamp)
+        except INVALID:
+            # An integrity conflict is not a disposable failed write.
+            reason = reason or "incomplete"
+        if not reason:
+            reason = batch.guard(deadline, cmd=cmd, cwd=cwd)
+        with receipt.lock():
+            end = time.monotonic()
+            if batch.stop_by is None and end >= deadline:
+                reason = "timed_out"
+            if reason:
+                require(end < batch.stop_window(deadline), "stop window expired")
+            receipt.save(status=status, exit_code=proc.returncode, group_empty=True, finished_at=end,
+                         cancel_requested=reason == "cancelled", result_sha256=result_hash,
+                         capture_status="incomplete" if reason else "complete")
+        return reason
+
+
+def read_batch(batch):
+    record = read_json(batch.fd, batch.name, True)
+    require(set(record) == BATCH_FIELDS and all(encode(record[k]) == encode(v) for k, v in batch.key.items())
+            and record["status"] in ("running", "stopped", "finished")
+            and type(record["cancel_requested"]) is bool and positive(record["started_at"])
+            and record["batch_hard_deadline"] == record["started_at"] + batch.spec["batch_budget"]
+            and all(set(m) == {"id", "status", "receipt_sha256", "reason"} for m in record["members"])
+            and [m["id"] for m in record["members"]] == [cmd["id"] for cmd in batch.spec["commands"]],
+            "batch receipt mismatch")
+    return record
+
+
+def cancel_batch(batch):
+    with batch.lock(), directory(batch.state["data_root"]) as root:
+        require(lock_before_release(root, time.monotonic() + 0.5), "state lock unavailable")
+        ownership(batch.state, root)
+        with directory(batch.args.task + "/.runtime") as runtime:
+            require(batch.state_stamp == at(runtime, "state.json"), "state changed")
+        batch.stamp = at(batch.fd, batch.name)
+        batch.record = read_batch(batch)
+        executor = batch.record["executor"]
+        require(batch.record["status"] == "running" and batch.record["finished_at"] is None
+                and encode(executor) == encode(identity(executor["pid"])), "inactive batch")
+        if not batch.record["cancel_requested"]:
+            batch.save(cancel_requested=True)
+    print("cancellation requested; exit not confirmed")
+    return 0
+
+
+def page(batch, cid, offset, count):
+    require(re.fullmatch(SEGMENT, cid) and offset >= 0 and 1 <= count <= 100, "invalid result page")
+    with batch.lock():
+        record = read_batch(batch)
+        ordinal, = [i for i, cmd in enumerate(batch.spec["commands"], 1) if cmd["id"] == cid]
+        cmd = batch.spec["commands"][ordinal - 1]
+        member = record["members"][ordinal - 1]
+        key = member_key(batch.key, cmd, ordinal)
+        receipt = read_json(batch.fd, cid + ".json", True)
+        rid = batch.args.request
+        q = batch.state["pending"].get(rid) or batch.state["history"][rid]
+        if rid in batch.state["history"] or "exit" in q:
+            evidence = q["exit"]["inventory"]
+            require(evidence[batch.name] == digest(record) and evidence[cid + ".json"] == digest(receipt)
+                    and evidence[cid + ".results.jsonl"] == receipt["result_sha256"], "history mismatch")
+        if "terminal_sha256" in q:
+            require(q["terminal_sha256"] == digest(record), "terminal batch changed")
+        require(set(receipt) == MEMBER_FIELDS and digest(receipt) == member["receipt_sha256"]
+                and all(encode(receipt[k]) == encode(v) for k, v in key.items())
+                and receipt["status"] == member["status"] and receipt["group_empty"] is True
+                and receipt["executor"] == record["executor"], "result receipt mismatch")
+    # Never hold the execution lock over a potentially large scan. No bytes
+    # reach the caller until the entire immutable file has been authenticated.
+    rows, total = [], 0
+    remaining = cmd["capture"]["limits"]["output_bytes"]
+    checksum = hashlib.sha256()
+    with regular(batch.fd, cid + ".results.jsonl", True) as stream:
+        require(os.fstat(stream.fileno()).st_size <= remaining, "result limit exceeded")
+        for raw in stream:
+            remaining -= len(raw)
+            require(remaining >= 0 and raw.endswith(b"\n"), "invalid result file")
+            checksum.update(raw)
+            row = json.loads(raw, object_pairs_hook=unique)
+            require(row["command_id"] == cid and row["seq"] == total + 1, "invalid result row")
+            if offset <= total < offset + count:
+                rows.append(row)
+            total += 1
+    require(checksum.hexdigest() == receipt["result_sha256"], "result digest mismatch")
+    print(json.dumps(dict(records=rows, next_offset=offset + count if total > offset + count else None),
+                     allow_nan=False))
+    return 0
+
+
+def batch_cli(args):
+    require("." not in args.request and re.fullmatch(r"[0-9a-f]{64}", args.command), "invalid batch identity")
+    state, spec, stamp = registration(args)
+    run_batch = args.action == "run-batch"
+    if run_batch:
+        results = load_results()
+        checks = validate_commands(spec, state, results)
+    with directory(args.task + "/verification/" + args.request, run_batch) as fd:
+        require(stat.S_IMODE(os.fstat(fd).st_mode) == 0o700, "unsafe evidence directory")
+        batch = Batch(args, fd, state, spec, stamp)
+        if args.action == "results":
+            cid, offset, count = args.page
+            return page(batch, cid, int(offset), int(count))
+        if args.action == "cancel-batch":
+            return cancel_batch(batch)
+        require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "cannot supervise descendants")
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupt)
+        return batch.execute(results, checks)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "cancel"))
+    parser.add_argument("action", choices=("run", "cancel", "run-batch", "cancel-batch", "results"))
     parser.add_argument("task")
     parser.add_argument("request")
     parser.add_argument("generation", type=int)
     parser.add_argument("command")
+    parser.add_argument("page", nargs="*")
     args = parser.parse_args()
-    require(args.generation > 0 and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value)
-                                        for value in (args.request, args.command)), "invalid identifier")
+    require(args.generation > 0 and all(re.fullmatch(SEGMENT, value) for value in (args.request, args.command))
+            and len(args.page) == (3 if args.action == "results" else 0), "invalid identifier or page")
     args.boot_id = BOOT.read_text().strip()
     require(args.boot_id, "missing boot identity")
+    if args.action not in ("run", "cancel"):
+        return batch_cli(args)
     if args.action == "cancel":
+        with directory(args.task + "/.runtime") as runtime:
+            state = read_json(runtime, "state.json")
+            require(type(state["schema"]) is int and state["schema"] == 1, "expected legacy task")
         with directory(args.task + "/verification/" + args.request) as folder:
             Receipt(args, folder).cancel()
         print("cancellation requested; exit not confirmed")

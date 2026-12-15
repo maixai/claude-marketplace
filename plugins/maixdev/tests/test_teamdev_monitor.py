@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -83,6 +84,23 @@ class WatchTests(unittest.TestCase):
             self.state['pending']['r1']['deadline'] = value
             with self.assertRaises(ValueError):
                 self.tick(30)
+
+    def test_supported_versions_and_report_clock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / '.runtime/state.json'
+            path.parent.mkdir()
+            for version in (1, 2, 3, True, 2.0):
+                state = dict(self.state, task_dir=temp, schema=version)
+                checksum = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+                path.write_text(json.dumps(dict(state, checksum=checksum)))
+                if type(version) is int and version in (1, 2):
+                    self.assertEqual(monitor.load(Path(temp)), state)
+                else:
+                    with self.assertRaises(ValueError):
+                        monitor.load(Path(temp))
+            self.state['pending']['r1'].update(acked=True, deadline=900, member_hard_deadline=130)
+            self.assertEqual(self.tick(899), [])
+            self.assertEqual(self.tick(900), [('no-progress', 'r1')])
 
     def test_command_rejects_links_and_emits_no_raw_data(self):
         with tempfile.TemporaryDirectory() as temp:

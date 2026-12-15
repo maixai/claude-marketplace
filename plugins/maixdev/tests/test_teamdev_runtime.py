@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -74,6 +75,14 @@ class Runtime(unittest.TestCase):
 
     def start(self, phase='design'):
         self.init()
+        if phase in {'test', 'baseline'}:
+            # Reconstruct the persisted v1 record and indexes in an isolated root.
+            for key in ('scope', 'phase_revision', 'plan', 'units', 'exemptions', 'baseline_taken'):
+                self.s.pop(key, None)
+            self.s['schema'] = 1
+            rt.save(self.state, dict(self.s, checksum=rt.digest(self.s)))
+            for p in rt.indexes(rt.store(), self.s):
+                rt.save(p, rt.owner(self.s))
         for name in ('design', 'review', 'approval', 'plan', 'baseline', 'test'):
             self.stage(name)
             if name == phase:
@@ -612,6 +621,457 @@ class Runtime(unittest.TestCase):
         self.refuse('restore', **new, not_cancelled=True)
         self.call('exit', **new)
         self.call('close')
+
+    @staticmethod
+    def sha(obj):
+        return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+    def setup_v2(self, browser=False):
+        self.init()
+        self.assertEqual(self.s['schema'], 2)
+        for p in rt.indexes(rt.store(), self.s):
+            self.assertEqual(json.loads(p.read_text())['schema'], 2)
+        for name in ('design', 'review', 'approval', 'plan'):
+            self.stage(name)
+        self.asset = self.work / 'sample.unspecified'
+        self.asset.write_bytes(b'original')
+        checks = [dict(id='screen', kind='browser', command=None, cases=[])] if browser else [
+            dict(id='check-' + c, kind='build', command=c, cases=[]) for c in ('a', 'b')]
+        self.plan = dict(input_id='v1', files=[str(self.asset), str(self.work / 'missing')],
+                         dirs=[str(self.work)], conditions='approval#scope', checks=checks)
+        self.call('phase', phase='baseline', evidence='plan', plan=self.plan)
+        self.assertEqual(self.s['phase_revision'], self.s['revision'])
+        self.assertEqual(self.s['scope'], 'project')
+        self.monitor()
+        self.bind(rt.RUNNER, 'runner')
+        capture = dict(format='build', stream=None, approval_ref='read', rules=[], mapping=None,
+                       limits=dict(event_bytes=1024, output_bytes=65536, buffer_bytes=8192))
+        self.commands = [dict(id=c, argv=['local-entry'], cwd=str(self.work), timeout=90,
+                              kind='build', capture=capture, requires=[]) for c in ('a', 'b')]
+        self.executor = dict(pid=2147483646, start_ticks=100, ppid=1, sid=2, pgid=2)
+
+    def register_v2(self, rid='run', **extra):
+        self.folder = self.task / 'verification' / rid
+        self.report = self.folder / (self.s['phase'] + '.md')
+        self.msg = dict(role=rt.RUNNER, input_id='v1', request_id=rid)
+        arg = dict(self.msg, files=[str(self.report)], step='U1', mode='work', **extra)
+        self.refuse('request', **dict(arg, files=[str(self.report), str(self.folder / 'other.md')]))
+        self.call('request', **arg)
+        self.refuse('add-files', request_id=rid, files=[str(self.folder / 'extra.md')])
+        self.msg.update(agent_id='runner', generation=1, evidence='current')
+        self.auth = dict(request_id=rid, commands=self.commands, checks=['check-a', 'check-b'],
+                         batch_budget=160, host_timeout=225, stop_method='cancel-batch', effects_ref='scope')
+
+    def dispatch_v2(self, interaction=False):
+        rid = self.msg['request_id']
+        if not interaction:
+            self.call('authorize-batch', **self.auth)
+            self.msg['batch_sha256'] = self.s['pending'][rid]['batch_sha256']
+        self.call('dispatched', request_id=rid)
+        self.call('launched', request_id=rid, task_id='host')
+        if not interaction:
+            self.refuse('ack', **dict(self.msg, batch_sha256='bad'))
+            self.refuse('authorize-batch', **self.auth)
+        self.call('ack', **self.msg)
+        self.assertIsNone(rt.edit(self.event(self.report, rt.RUNNER, 'runner')))
+        self.deny(self.folder / 'other.md', rt.RUNNER, 'runner')
+        self.folder.mkdir(parents=True, mode=0o700)
+        self.report.write_bytes(b'decision\r\n')
+        self.ex = dict(self.msg, task_id='host', terminal='done', side_effects='none',
+                       report_sha256=hashlib.sha256(b'decision\r\n').hexdigest())
+        if interaction:
+            self.ex.update(interaction_ref='screenshots')
+        else:
+            self.ex.update(command_exit='all', no_writers='checked')
+
+    def write_batch(self, statuses=('exited', 'exited'), status='finished', reason=None):
+        common = dict(version=2, task=str(self.task), request_id=self.msg['request_id'], generation=1,
+                      boot_id=self.boot, batch_sha256=self.msg['batch_sha256'], executor=self.executor,
+                      cancel_requested=False)
+        started = self.s['pending'][self.msg['request_id']]['ack_time']
+        members = []
+        for i, (c, state) in enumerate(zip(self.auth['commands'], statuses), 1):
+            cid = c['id']
+            r = dict(id=cid, status=state, reason=None, receipt_sha256=None)
+            members.append(r)
+            if state in ('pending', 'not_run'):
+                r['reason'] = reason
+                continue
+            running = state == 'claimed'
+            record = dict(common, command_id=cid, command_sha256=self.sha(c), ordinal=i,
+                          child=dict(pid=2147483645, ppid=self.executor['pid'], sid=2147483645,
+                                     pgid=2147483645, start_ticks=101), deadline=1089 + i,
+                          status='running' if running else state, exit_code=None if running else 1,
+                          group_empty=None if running else True, finished_at=None if running else started + i - 1,
+                          format='build', result_sha256=None, capture_status='pending' if running else 'complete')
+            if not running:
+                (self.folder / (cid + '.results.jsonl')).write_bytes(b'{}\n')
+                record['result_sha256'] = hashlib.sha256(b'{}\n').hexdigest()
+            raw = json.dumps(record).encode() + b'\n'
+            (self.folder / (cid + '.json')).write_bytes(raw)
+            if not running:
+                r['receipt_sha256'] = hashlib.sha256(raw).hexdigest()
+        batch = dict(common, started_at=started, batch_hard_deadline=started + 160, status=status,
+                     members=members, finished_at=None if status == 'running' else self.now, reason=reason)
+        (self.folder / '.batch.json').write_text(json.dumps(batch))
+
+    def test_atomic_batch_contract_and_raw_bytes(self):
+        self.setup_v2()
+        self.register_v2()
+        self.refuse('authorize-command', request_id='run', command=self.commands[0], stop_method='cancel')
+        self.refuse('dispatched', request_id='run')
+        a, b = self.commands
+        for changes in [dict(commands=[]), dict(commands=[a, a]), dict(commands=[a, dict(b, requires=['b'])]),
+                        dict(commands=[a, dict(b, cwd=str(self.work) + '/')]), dict(commands=[a, dict(b, timeout=True)]),
+                        dict(commands=[a, dict(b, unknown=True)]), dict(host_timeout=224.99), dict(batch_budget=True),
+                        dict(checks=['check-a']), dict(command=a), dict(checks=['check-b', 'check-b'])]:
+            self.refuse('authorize-batch', **dict(self.auth, **changes))
+        self.dispatch_v2()
+        dirs = self.work.stat()
+        files = {str(self.asset): hashlib.sha256(b'original').hexdigest(), str(self.work / 'missing'): None}
+        plan = dict(self.plan, files=files, dirs={str(self.work): [dirs.st_dev, dirs.st_ino]})
+        spec = dict(self.auth, version=2, task_id=self.s['task_id'], task_dir=str(self.task), session_id='s1',
+                    session_generation=1, agent_id='runner', generation=1, boot_id=self.boot, phase='baseline',
+                    phase_revision=6, scope='project', unit=None, input_id='v1', input_stamp=self.sha(files),
+                    plan_sha256=self.sha(plan), report=str(self.report))
+        self.assertEqual(self.msg['batch_sha256'], self.sha(spec))
+        self.now += 10
+        self.write_batch()
+        self.refuse('finish', **dict(self.ex, report_sha256='0' * 64), outcome='complete')
+        self.call('finish', **self.ex, outcome='complete')
+        ref = [dict(request_id='run', report_sha256=self.ex['report_sha256'], check_ids=self.auth['checks'],
+                    decision_ref='baseline failures')]
+        for file in ('a.results.jsonl', 'b.json', '.batch.json', 'baseline.md'):
+            p = self.folder / file
+            raw = p.read_bytes()
+            p.write_bytes(raw + b' ')
+            self.refuse('phase', phase='test', unit='U1', batch_refs=ref, evidence='changed')
+            p.write_bytes(raw)
+        self.call('phase', phase='test', unit='U1', batch_refs=ref, evidence='checked')
+
+    def test_replan_requires_original_baseline_and_verified_scope(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 5
+        self.write_batch()
+        self.call('finish', **self.ex, outcome='complete')
+        refs = [dict(request_id='run', report_sha256=self.ex['report_sha256'], check_ids=self.auth['checks'],
+                     decision_ref='pre-change')]
+        anchor = dict(phase_revision=self.s['phase_revision'], plan_sha256=self.sha(self.s['plan']),
+                      input_stamp=self.sha(self.s['plan']['files']))
+        self.call('protect', files=[str(self.asset)])
+        self.call('phase', phase='test', evidence='baseline verified', unit='U1', batch_refs=refs)
+        (self.work / 'missing').write_bytes(b'business change')
+        self.call('monitor-stop', monitor_generation=1, evidence='replan')
+        for phase in ('requirements', 'design', 'review', 'approval', 'plan'):
+            self.stage(phase)
+        self.refuse('phase', phase='baseline', plan=self.plan, evidence='not a new baseline')
+        scope = {k: self.plan[k] for k in ('checks', 'dirs', 'files', 'conditions')}
+        update = dict(phase='test', evidence='replanned', unit='U2', baseline_ref=anchor, batch_refs=refs,
+                      baseline_scope=scope, scope_ref='approval#coverage')
+        for field in ('scope_ref', 'baseline_ref', 'batch_refs', 'baseline_scope'):
+            self.refuse('phase', **{k: v for k, v in update.items() if k != field})
+        for override in [dict(batch_refs=[]), dict(batch_refs=[dict(refs[0], decision_ref='different')]),
+                         dict(baseline_ref=dict(anchor, input_stamp='f' * 64)),
+                         dict(baseline_scope=dict(scope, files=[str(self.work / 'new')])),
+                         dict(baseline_scope=dict(scope, dirs=[])),
+                         dict(baseline_scope=dict(scope, conditions='different')),
+                         dict(baseline_scope=dict(scope, checks=[dict(scope['checks'][0], command='other')]))]:
+            self.refuse('phase', **dict(update, **override))
+        for path in (self.report, self.folder / '.batch.json', self.folder / 'a.json', self.folder / 'a.results.jsonl'):
+            raw = path.read_bytes()
+            path.write_bytes(raw + b' ')
+            self.refuse('phase', **update)
+            path.write_bytes(raw)
+        self.call('phase', **update)
+        self.assertEqual(self.s['units'], ['U1', 'U2'])
+        self.assertEqual(self.s['protected'], [str(self.asset)])
+        self.assertEqual(self.s['baseline_ref'], anchor)
+        self.assertTrue(self.s['plan_handed_off'])
+        self.assertEqual(self.s['events'][-1]['scope_ref'], 'approval#coverage')
+
+    def test_initial_plan_cannot_skip_baseline_by_reference(self):
+        self.init()
+        for phase in ('design', 'review', 'approval', 'plan'):
+            self.stage(phase)
+        self.refuse('phase', phase='test', evidence='forged', unit='U1', baseline_ref={},
+                    batch_refs=[], baseline_scope={}, scope_ref='none')
+
+    def simulate_pids(self, ticks):
+        # Only the two simulated receipt PIDs exist in this private process table.
+        original_stat, original_read = os.stat, Path.read_bytes
+        synthetic = {'/proc/2147483646': 100, '/proc/2147483645': 101}
+
+        def fake_stat(p, *args, **kwargs):
+            if str(p) in synthetic:
+                return original_stat(self.root)
+            return original_stat(p, *args, **kwargs)
+
+        def fake_read(p):
+            if p.name == 'stat' and str(p.parent) in synthetic:
+                pid = p.parent.name
+                value = ticks.get(pid, 222)
+                return (pid + ' (test ) name) S ' + '1 ' * 18 + str(value) + ' 0').encode()
+            return original_read(p)
+
+        for mock in [patch.object(rt.os, 'stat', fake_stat), patch.object(Path, 'read_bytes', fake_read)]:
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_terminal_pid_reuse_is_not_a_live_execution(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 5
+        self.write_batch()
+        ticks = {'2147483646': 100}
+        self.simulate_pids(ticks)
+        self.refuse('finish', outcome='complete', **self.ex)
+        ticks.clear()
+        ticks['2147483645'] = 101
+        self.refuse('finish', outcome='complete', **self.ex)
+        ticks['2147483645'] = 'unknown'
+        self.refuse('finish', outcome='complete', **self.ex)
+        ticks.clear()
+        self.call('progress', **dict(self.msg, evidence='receipts'))
+        self.call('finish', outcome='complete', **self.ex)
+
+    def test_manual_audit_remains_strict_for_reused_pids(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 5
+        self.call('cancel', evidence='stop')
+        self.write_batch(('exited', 'not_run'), 'stopped', 'revoked')
+        self.simulate_pids({})
+        inventory = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.folder.iterdir()}
+        inventory.update({'b.json': None, 'b.results.jsonl': None})
+        ex = dict(self.ex, boot_id=self.boot, identity_audit='owner', process_audit='descendants',
+                  process_state='absent', inventory=inventory,
+                  command_digests={c['id']: self.sha(c) for c in self.commands})
+        self.refuse('archive-cancelled', previous_session_id='s1', workspace=str(self.work), owner_exit='ended',
+                    evidence='verified', exits={'run': ex}, user_confirmation='confirmed')
+        self.call('exit', **self.ex)
+
+    def test_pid_reuse_does_not_excuse_missing_or_conflicting_receipts(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 5
+        self.call('freeze', request_id='run', evidence='revoke')
+        self.simulate_pids({})
+        self.write_batch(('exited', 'pending'), 'running')
+        self.refuse('exit', **self.ex)
+        self.write_batch(('exited', 'not_run'), 'stopped', 'revoked')
+        p = self.folder / 'a.json'
+        raw = p.read_bytes()
+        p.write_bytes(raw + b' ')
+        self.refuse('exit', **self.ex)
+        p.write_bytes(raw)
+        self.call('exit', **self.ex)
+
+    def test_result_preflight_does_not_block_revocation(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 5
+        self.write_batch()
+        original = rt.artifact
+        entered, release = threading.Event(), threading.Event()
+
+        def delay(p, read=False):
+            if p.name == 'a.results.jsonl':
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return original(p, read)
+
+        with patch.object(rt, 'artifact', delay), concurrent.futures.ThreadPoolExecutor(2) as pool:
+            finish = pool.submit(rt.apply, self.payload('finish', outcome='complete', **self.ex))
+            try:
+                self.assertTrue(entered.wait(2))
+                revoke = pool.submit(rt.apply, self.payload('freeze', request_id='run', evidence='signal'))
+                self.assertIn('stopped_batch', revoke.result(2)['pending']['run'])
+            finally:
+                release.set()
+            self.assertIsInstance(finish.exception(2), rt.Invalid)
+
+    def test_explicit_documentation_exemption_keeps_asset_protection(self):
+        self.init()
+        for stage in ('design', 'review', 'approval'):
+            self.stage(stage)
+        doc = str(self.work / 'notes')
+        exemption = dict(unit='U1', files=[doc], approval_ref='approved#docs', preservation_ref='unchanged')
+        fields = dict(phase='plan', evidence='plan', approval='confirmed', first_unit='U1', exemptions=[exemption])
+        self.refuse('phase', **fields, existing_tests=[])
+        asset = self.work / 'suite.nohint'
+        asset.write_bytes(b'suite')
+        self.call('phase', **fields, existing_tests=[str(asset)])
+        base = dict(input_id='v1', files=[doc, str(asset)], dirs=[], conditions='browser tests',
+                    checks=[dict(id='screen', command=None, kind='browser', cases=[])])
+        self.call('phase', phase='baseline', plan=base, evidence='plan')
+        self.monitor()
+        self.bind(rt.RUNNER, 'runner')
+        self.commands = []
+        self.register_v2(interaction=['screen'])
+        self.dispatch_v2(interaction=True)
+        self.call('finish', **self.ex, outcome='complete')
+        refs = [dict(request_id='run', report_sha256=self.ex['report_sha256'], check_ids=['screen'], decision_ref='ok')]
+        self.call('protect', files=[str(asset)])
+        self.call('phase', phase='test', unit='U1', evidence='baseline', batch_refs=refs)
+        asset.write_bytes(b'changed')
+        red = dict(phase='red', plan=dict(base, checks=[]), evidence='doc only')
+        self.refuse('phase', **red)
+        asset.write_bytes(b'suite')
+        self.call('phase', **red)
+        self.refuse('phase', phase='develop', evidence='skip', not_applicable='free text')
+        self.call('phase', phase='develop', evidence='docs', not_applicable='approved#docs')
+        self.bind(rt.DEV, 'dev')
+        self.refuse('request', role=rt.DEV, mode='work', request_id='dev', step='U1', input_id='v1',
+                    files=[str(self.work / 'other')])
+        msg = self.request(rt.DEV, 'dev', files=[doc])
+        self.call('ack', **msg)
+        self.assertIsNone(rt.edit(self.event(doc, rt.DEV, 'dev')))
+
+    def test_missing_result_blocks_collection_not_recovery_and_no_legacy_mix(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 5
+        self.write_batch()
+        self.refuse('finish', **self.ex, command_id='a', outcome='complete')
+        p = self.folder / 'a.results.jsonl'
+        p.unlink()
+        self.refuse('finish', **self.ex, outcome='complete')
+        self.call('finish', **self.ex, outcome='blocked')
+        self.assertEqual(self.s['history']['run']['exit']['usable'], ['check-b'])
+        self.register_v2('cover')
+        self.refuse('authorize-batch', **self.auth)
+
+    def test_member_clock_replacement_and_report_bound(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 2
+        self.write_batch(('claimed', 'pending'), 'running')
+        for i in (1, 2):
+            if i == 2:
+                self.call('monitor-stop', monitor_generation=1, evidence='renew')
+                self.write_batch(('exited', 'claimed'), 'running')
+                self.monitor()
+                self.refuse('checkpoint', **dict(cp, evidence='old member'))
+            cp = dict(self.msg, ordinal=i, command_id='ab'[i - 1], seconds=600, evidence='point' + str(i))
+            self.call('checkpoint', **cp)
+            self.assertEqual(self.s['pending']['run']['deadline'], 1089 + i)
+        self.refuse('progress', **dict(self.msg, evidence='not done'))
+        self.write_batch()
+        self.call('progress', **dict(self.msg, evidence='all done'))
+        self.assertEqual(self.s['pending']['run']['deadline'], 1602)
+        self.now += 600
+        self.call('progress', **dict(self.msg, evidence='checked AC'))
+        self.assertEqual(self.s['pending']['run']['deadline'], 2202)
+        self.refuse('progress', **dict(self.msg, evidence='more'))
+        self.refuse('checkpoint', **dict(cp, evidence='resurrect'))
+
+    def test_manual_recovery_checks_every_receipt_even_with_broken_intent(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 2
+        self.write_batch(('claimed', 'pending'), 'running')
+        self.call('cancel', evidence='cancelled')
+        self.assertIn('stopped_batch', self.s['pending']['run'])
+        self.refuse('exit', **self.ex)
+        (self.folder / '.batch.json').write_bytes(b'{')
+        p = self.folder / 'a.json'
+        raw = p.read_bytes()
+        rec = json.loads(raw)
+        rec['child']['pid'] = os.getpid()
+        p.write_text(json.dumps(rec))
+        audit = dict(self.ex, boot_id=self.boot, identity_audit='owner', process_audit='descendants',
+                     process_state='absent', inventory={}, command_digests={c['id']: self.sha(c) for c in self.commands})
+        fields = dict(previous_session_id='s1', workspace=str(self.work), owner_exit='ended', evidence='verified',
+                      exits={'run': audit}, user_confirmation='confirmed')
+        for live in [True, False]:
+            if not live:
+                p.write_bytes(raw)
+            audit['inventory'] = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in self.folder.iterdir()}
+            audit['inventory'].update({'b.json': None, 'b.results.jsonl': None, 'a.results.jsonl': None})
+            if live:
+                self.refuse('archive-cancelled', **fields)
+        self.refuse('archive-cancelled', **dict(fields, user_confirmation=False))
+        self.call('archive-cancelled', **fields)
+        self.assertEqual(self.s['phase'], 'closed')
+
+    def test_pending_tail_dangling_link_and_missing_claim(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2()
+        self.now += 4
+        self.write_batch(('exited', 'claimed'), 'running')
+        (self.folder / 'b.json').unlink()
+        self.call('freeze', request_id='run', evidence='stalled')
+        self.refuse('exit', **self.ex)
+        self.write_batch(('exited', 'not_run'), 'stopped', 'cancelled')
+        stray = self.folder / 'b.results.jsonl'
+        stray.symlink_to('missing')
+        self.refuse('exit', **self.ex)
+        stray.unlink()
+        self.call('exit', **self.ex)
+
+    def test_supplement_only_replaces_unexecuted_checks(self):
+        self.setup_v2()
+        self.register_v2()
+        self.commands[1]['requires'] = ['a']
+        self.dispatch_v2()
+        self.now += 3
+        self.write_batch(('exited', 'not_run'), 'finished', 'dependency')
+        self.refuse('finish', **self.ex, outcome='complete')
+        self.call('finish', **self.ex, outcome='blocked')
+        ref = dict(request_id='run', report_sha256=self.ex['report_sha256'], check_ids=['check-a'], decision_ref='AC')
+        self.refuse('phase', phase='test', unit='U1', batch_refs=[ref], evidence='missing')
+        self.register_v2('repair', supplements=[dict(request_id='run', check_ids=['check-b'], reason='resolved')])
+        self.refuse('authorize-batch', **self.auth)
+        self.auth.update(commands=[dict(self.commands[1], requires=[])], checks=['check-b'])
+        self.dispatch_v2()
+        self.write_batch(('exited',))
+        self.call('finish', **self.ex, outcome='complete')
+        refs = [ref, dict(ref, request_id='repair', check_ids=['check-b'])]
+        self.call('phase', phase='test', unit='U1', batch_refs=refs, evidence='all checked')
+
+    def test_browser_reentry_and_final_scope(self):
+        self.setup_v2(browser=True)
+        self.refuse('request', mode='work', role=rt.RUNNER, request_id='fake', input_id='v1', step='U1',
+                    files=[str(self.task / 'verification/fake/baseline.md')], interaction=['other'])
+        for i, stage in enumerate(('baseline', 'red', 'red', 'verify', 'final')):
+            if i:
+                self.call('phase', phase=stage, evidence='review', plan=self.plan,
+                          batch_refs=refs if i >= 3 else [], reopen_ref='repeat' if i == 2 else None)
+            if i == 2:
+                self.refuse('phase', phase='develop', evidence='stale', batch_refs=refs)
+            rid = 'screen-' + str(i)
+            self.register_v2(rid, interaction=['screen'])
+            self.dispatch_v2(interaction=True)
+            self.refuse('finish', outcome='complete', **dict(self.ex, interaction_ref=''))
+            self.call('finish', outcome='complete', **self.ex)
+            refs = [dict(request_id=rid, report_sha256=self.ex['report_sha256'], check_ids=['screen'], decision_ref='ok')]
+            if i == 0:
+                self.call('protect', files=[str(self.asset)])
+                self.call('phase', phase='test', unit='U1', evidence='review', batch_refs=refs)
+            if i == 2:
+                self.call('phase', phase='develop', evidence='red', batch_refs=refs)
+                self.bind(rt.DEV, 'dev')
+                self.refuse('request', role=rt.DEV, mode='work', request_id='modify', input_id='v1',
+                            step='U1', files=[str(self.asset)])
+        self.assertIsNone(self.s['unit'])
+        self.refuse('phase', phase='develop', evidence='who')
+        self.refuse('phase', phase='develop', unit='U9', evidence='unknown')
+        self.call('phase', phase='code-review', evidence='review', batch_refs=refs)
+        self.call('monitor-stop', monitor_generation=1, evidence='summary')
+        (self.work / 'missing').write_text('drift')
+        self.refuse('phase', phase='summary', evidence='wrong stamp', batch_refs=refs)
+        (self.work / 'missing').unlink()
+        self.call('phase', phase='summary', evidence='final', batch_refs=refs)
 
     def test_alias_and_plugin_index_loss(self):
         alias = self.root / 'docs'

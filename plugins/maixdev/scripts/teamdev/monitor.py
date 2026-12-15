@@ -10,15 +10,23 @@ import time
 from pathlib import Path
 
 
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate state field')
+    return result
+
+
 def load(task):
     path = task / '.runtime/state.json'
     if not task.is_absolute() or path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError('unsafe state path')
     with path.open(encoding='utf-8') as stream:
-        state = json.load(stream)
+        state = json.load(stream, object_pairs_hook=unique)
     checksum = state.pop('checksum')
     raw = json.dumps(state, sort_keys=True, allow_nan=False).encode()
-    if state['schema'] != 1 or state['task_dir'] != str(task) or hashlib.sha256(raw).hexdigest() != checksum:
+    if (type(state['schema']) is not int or state['schema'] not in (1, 2)
+            or state['task_dir'] != str(task) or hashlib.sha256(raw).hexdigest() != checksum):
         raise ValueError('invalid state')
     return state
 

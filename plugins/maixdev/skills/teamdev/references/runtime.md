@@ -53,13 +53,35 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 2. 没有有效监测时按下节启动并确认。最后一步 `dispatched` 加 `request_id`，随后立即实际派发。拿到真实宿主本轮执行 ID 后 `launched` 加 `request_id, task_id`。核对启动结果与宿主任务通知的 `task-id`；若复唤只返回 `resumedAgentId`，只有已核实该宿主对该后台角色复用同一任务 ID、本轮确实恢复了该绑定且无旧执行时，才可沿用已证实的映射。不得猜测、用显示名替代或跨会话套用。无法建立映射就明确阻塞，不无限等待；无写入的准备轮可在收齐真实终态及 ID 后补登记。未派发的意图可 `withdraw` 加 `request_id, evidence`，已派发不得撤单重放。
 3. **消息公共字段**：`request_id, role, generation, agent_id, input_id, evidence`，其中 `generation` 取 `pending[request_id].generation`，`agent_id` 核对宿主真实来源，`evidence` 为本次新事实的脱敏引用。首次就绪核对启动结果、观察与返回后执行 `bind` 加消息公共字段，就绪请求到此结束。之后新建 `work` 请求，重复步骤 1、2，向已绑定 ID 派发。
 4. 正式接单、进展分别 `ack`、`progress` 加消息公共字段。真实 `ack` 登记前不得写入或运行命令。仅 `SendMessage` 中经 Main 核实的新事实可算进展，重复不顺延。正式请求通过 `finish` 加消息公共字段、`outcome`（`complete`、`blocked` 或 `need-info`）和下述退出字段结案并撤权。结果先到可直接核实结案；`complete` 表示交接完成，不代替业务通过。对照 `history` 忽略迟到通知。
-5. **退出字段**：`task_id` 必须匹配本轮宿主 ID，`terminal` 和 `side_effects` 分别引用已核实的终态及现场、副作用检查。含授权命令时另传 `command_id, command_exit, no_writers`，脚本还要核对本轮真实凭据、命令指纹、终态与进程组回收；直通时加 `peer_exit` 引用另一端的终态。不能把停止请求或超时写成终态。
+5. **退出字段**：`task_id` 必须匹配本轮宿主 ID，`terminal` 和 `side_effects` 分别引用已核实的终态及现场、副作用检查。含授权命令时另按版本提供执行与回收证明；直通时加 `peer_exit` 引用另一端的终态。不能把停止请求或超时写成终态。
 
 特殊请求：
 
 - `review` 首审冻结后，Reviewer 用 `mode=consult-readonly`，附 `evidence` 引用冻结记录，不传写清单。接收者自动取 Architect 的绑定，核实 `peer_id, peer_generation`。Reviewer 向 Main 确认后才单向提问；共享 120 秒确认、从派发起 600 秒总期限。结案后用 Architect 原 ID 和 `mode=check-route` 发独立只读核对，结果须直接回 Main 并 `finish` 为 `complete`，才解除 `route_checks`。
 - `check-route` 超时先 `freeze`、核实退出后 `exit`。若收到 `blocked` 或 `need-info`，带齐退出字段的 `finish` 只记录失败并冻结，仍留在 `pending`；不重复 `exit`，不直接换请求重试。确认非用户取消后，按下文 `restore` 用同一 Architect ID 重试一次。再次失败也必须先证实退出，再 `rebuild` 退役旧 ID。始终沿用本次核对的 `step`，累计最多两次重建；超限就阻塞。此时 `review` 阶段仅允许替代 Architect 只读 `ready`、`bind`，再单独 `check-route`，不能派写任务。手动续作、换代或绑定均不解除路由门禁，须核实当前绑定的结果确实回到 Main 才可 `finish` 为 `complete`。
-- Runner 每条命令单独一个 `work` 请求。派发前 `authorize-command` 加 `request_id, stop_method, command`，其中 `command` 恰有 `id, argv, cwd, timeout`，分别是单段编号、固定非空字符串数组、工作区内规范绝对目录、有限正秒数。先读[受控执行](runner.md)。禁止附密钥。未跟踪的执行不得交接。
+- Runner 按下节登记。新建任务一律 `schema=2`，沿用原索引目录，索引、状态必须同版。已有 `schema=1` 任务不迁移：仍按原阶段顺序、每条命令一个 `work`，`authorize-command` 加 `request_id, stop_method, command`，其中 `command` 恰有 `id, argv, cwd, timeout`，退出时传 `command_id, command_exit, no_writers`，冻结保留 `stopped_command`。下节新增字段仅用于 v2，两个版本不得混用。
+
+## v2 阶段计划与 Runner 批次
+
+`phase` 进入 `baseline/red/verify/final` 时另传 `plan`。以下为附加字段示意；实际用独立的批准清单，不能从本次输出反推。`conditions` 引用已核实的环境、各项 AC、独立预期、入口、判据和授权条件。`files` 列全部有关项目文件（含缺失项、测试、配置），不列进度文档；`dirs` 列所有命令目录。脚本转换为文件摘要和目录身份映射，返回 `phase_revision`、`scope` 和 `unit`，全局两阶段为 `project/null`。测试项逐项列 `suite,test,attempts`，构建和浏览器项 `cases=[]`，浏览器项 `command=null`。
+
+```json
+{"phase":"baseline","evidence":"approval-v1","plan":{"input_id":"v1","files":["/work/product/asset"],"dirs":["/work/product"],"conditions":"approved-plan-v1#checks","checks":[{"id":"AC1","command":"unit","kind":"test","cases":[{"suite":"core","test":"case-a","attempts":1}]},{"id":"AC2","command":"package","kind":"build","cases":[]}]}}
+```
+
+1. `request` 用 `mode=work`、同一 `input_id`、唯一新文件 `verification/<请求编号>/<阶段>.md` 的绝对路径，不得 `add-files`。纯浏览器请求另传 `interaction:[检查编号]`，只含浏览器项，不登记命令；混合批次不传 `interaction`，在 `checks` 中列浏览器编号。先读[受控执行](runner.md)，禁止附密钥。
+2. 派发前一次 `authorize-batch` 传 `request_id, checks, commands, batch_budget, host_timeout, stop_method, effects_ref`。`checks` 为非空检查编号数组，须包含每条命令负责的全部项。`commands` 按顺序列 `id, argv, cwd, timeout, kind, capture, requires`，即唯一编号、固定非空字符串数组、计划内规范绝对目录、有限正秒数、计划类型、采集约定和前置命令编号数组。`batch_budget` 不超获批总秒数，`host_timeout` 不超核实的宿主上限且至少比批预算多 65 秒（含 60 秒停止期，实际启动与交付需要更多时据实增加）。`effects_ref` 定位副作用、停止、清理和证据范围。返回 `pending[请求编号].batch` 和 `batch_sha256`，不得替换或追加。
+3. 按原流程一次 `dispatched`、`launched`、`ack`，命令批次的 `ack, checkpoint, progress, finish, exit` 在消息公共字段外均传同一 `batch_sha256`。`finish, exit` 传 `task_id, terminal, side_effects, report_sha256`（缺报告时明确 `null`，不能 `complete`）；命令批次另传 `command_exit, no_writers` 引用批执行器、各成员及后代退出清查，不传旧 `command_id`。含浏览器项时另传 `interaction_ref` 引用真实交互、截图等证据。报告摘要一律按原始字节计算。`complete` 只表示取证完成，正常非零仍由 Main 逐项核验，未执行或缺失结果不能记全。
+4. `checkpoint` 传 `command_id, ordinal, seconds`（序号从 1 起）；核对当前认领项、运行凭据和批次硬期限，换项重新登记。批终态后可直接结案，或用 `progress` 转入报告期，诊断截止为终态后 600 秒，仅凭新增实证再续一次，最晚终态后 1200 秒；首次通知已过期就立即诊断，不能以 `grace` 延长。纯交互仍按普通请求计时。
+5. 向前推进的 `phase` 另传 `batch_refs`，例如 `[{"request_id":"B1","report_sha256":"替换为原始字节摘要","check_ids":["AC1","AC2"],"decision_ref":"decisions/v1#B1"}]`。每项恰有一个当前入口下的有效来源。`red → verify` 另传 `counterexample_ref`。`final → code-review → summary` 两次传同一组引用，每次复核终版。全局返工显式给出责任 `unit`。
+
+### v2 返工与补验
+
+- 首次 `baseline → test` 后，状态保留 `baseline_ref`（`phase_revision, plan_sha256, input_stamp`）、`baseline_refs`（原 `batch_refs`）及 `events` 中对应的改动前计划。业务改动后禁止重新执行 `baseline` 冒充改动前状态。若退回需求或设计并重新审批、排期，进入 `plan` 后可直接申请 `phase=test`，除 `unit, evidence` 外，原样传 `baseline_ref`、以 `baseline_refs` 原值传 `batch_refs`，另传 `baseline_scope, scope_ref`。首次排期不得走这条路径。
+- `baseline_scope` 按重新批准的范围列出全部仍需比对改动前行为的 `files, dirs, checks, conditions`，格式同进入基线时的 `plan`，但不传 `input_id`。文件、目录和检查只能取原范围或其子集，检查定义及条件不得变。`scope_ref` 引用 Main 逐项比对新旧计划、环境、输入变更及新增能力的依据。脚本复核原输入清单指纹、原批引用和所有原件，不拿当前工作区重新计算改动前内容。原件变动或范围有缺口必须阻塞并回设计核实。沿用基线不清除已处理单元、保护清单和重试计数，也不免重新执行当前单元和终版验证。
+- `verify → test` 更换 U 时须交齐当前 U 的 `batch_refs`。修订同一 U 的测试或退回业务修改时不假造通过引用；从全局阶段回退只能指定已有 U。`baseline/red/verify/final` 无在途请求、无待恢复事项且原批准仍有效时，可带新的 `plan` 和 `reopen_ref` 同阶段重开；即使输入相同也不能复用旧入口的引用，不清重试计数。基线只能在项目未改时重开。审批、终版、冻结资产、环境或额外未跟踪项有变化时，先核查变更并按完整范围返工。
+- 仅在原 `blocked/need-info` 已查清退出、故障已解除、条件与副作用不变且重新获准时，用同一 `step`、新请求号，在 `request` 增加 `supplements:[{"request_id":"B1","check_ids":["AC2"],"reason":"decisions/v1#repaired"}]`。补批只能承担所列缺项，原批可引用范围见 `history.B1.exit.usable`，不能覆盖完整旧失败。缺报告时不给原批任何可用项；整批取证完整但业务仍有疑问时，不能挑选重跑。补验报告逐项对照两批；推进的 `batch_refs` 分列每批的可用项，未解冲突交 Main，不得靠换 ID 掩盖。
+- 纯文档 U 只免新增 RED 命令。进入 `plan` 时另传 `first_unit` 和 `exemptions:[{"unit":"U1","files":["/work/product/notes"],"approval_ref":"approval#docs","preservation_ref":"plan#unchanged"}]`，明确文档路径和保留行为。首个 U 获豁免时，进入 `plan` 同时传非空 `existing_tests` 项目路径数组，且至少一项实际存在；否则阻塞并回设计核实。进入 `test` 前先 `protect` 核实原有测试。此 U 进入 `red` 仍登记完整输入，`checks:[]`，不派空请求；`red → develop` 传 `not_applicable`，值须等于该 U 的 `approval_ref`。新增、修改或漏列保护清单均不得靠豁免推进，Developer 只可写获批文档及原授权问题单。其他阶段不能用空清单。
 
 ## 监测与期限
 
@@ -69,7 +91,7 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 
 ## 冻结、恢复与关闭
 
-1. 用户取消立即 `cancel` 加 `evidence`，停止监测和派工，核对所有在途对象，不恢复。技术异常先 `freeze` 加 `request_id, evidence`，撤销写权及命令授权，保留 `stopped_command` 和 `stop_deadline`。按批准范围停止确切执行。60 秒不能证明退出、凭据异常、缺有效任务 ID 或无法跟踪时明确阻塞，不重建。
+1. 用户取消立即 `cancel` 加 `evidence`，停止监测和派工，核对所有在途对象，不恢复。技术异常先 `freeze` 加 `request_id, evidence`，撤销写权和启动权，保留 `stopped_batch`（v1 为 `stopped_command`）及 `stop_deadline`。按批准范围停止确切执行。60 秒不能证明退出、凭据异常、缺有效任务 ID 或无法跟踪时明确阻塞，不重建。
 2. `exit` 加 `request_id` 和全部退出字段；只读准备失败时已观察到的 ID 另传 `agent_id` 退役。用户取消的请求在这一步归档。直通失败确认双方退出后用 `end-consult` 加 `request_id, evidence`，按上文核对路由；路由不明转人工恢复。
 3. 已证实非用户取消、已退出且完成现场核对后，`restore` 加 `request_id, not_cancelled:true, evidence`，再用**同一逻辑步骤、新请求 ID、原角色 ID** 恢复一次。再次失败须重新冻结并证实退出，才可用相同字段 `rebuild`，退役旧 ID、增加代次，重新 `ready`、`bind`、派工。尚未绑定的失败准备不能假造原 ID。每角色每未结步骤累计最多两次重建；查看 `recoveries, retries`，不能换号绕过。
 4. 人工 `resume` 仅在原会话确已失效或系统启动、时钟变化并已对账时使用。普通同会话继续直接核对现有状态。传新 `session_id`、原 `expected_revision, task_dir, workspace, previous_session_id`，`owner_exit` 引用旧会话退出依据，`evidence` 引用审批、文件、执行和阶段复核，`exits` 按所有已派未结请求 ID 索引，每项含 `request_id, not_cancelled:true` 和全部退出字段。若未取得宿主执行 ID，所在项另传独立人工进程清查 `process_audit`，身份无法确证则不得继续。命令凭据异常须按下节专门处理。脚本归档未结记录，保留期限和累计次数，更新会话、监测及角色代次；重新核实就绪并绑定，不复用旧 ID，不重放已产生副作用的步骤。
@@ -79,7 +101,18 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 
 已 `cancel` 但跨会话、重启或同会话丢失凭据导致无法正常 `exit`、`close` 时，仅可 `archive-cancelled`，不能 `resume`。必须先核实旧会话已退出（同会话时核实已取消的调度和旧执行全部终止）、用户明确确认只归档、无未决进程和外部操作。附 `workspace, previous_session_id, owner_exit, evidence, user_confirmation, exits`，含义同人工续作；当前调用者的 `session_id` 仍传真实值。`exits` 逐请求提供 `request_id` 和全部退出字段，不传 `not_cancelled:true`。异常凭据另按下节补证。脚本对照原会话、工作区、任务索引及修订号，不向核对者转移任何绑定。只将旧请求归档为 `cancelled`、退役角色、关闭任务并释放原索引，不启动监测、重派或复活角色。
 
-### 命令凭据损坏或未终态时如何补证
+### v2 批次退出和人工清查
+
+`finish`、`exit` 核对真实宿主终态、批执行器和已启动成员的退出、凭据和目录项。`freeze` 后有效的批意图只允许已决定前缀和未认领 `pending` 尾项；未启动项不得有任何凭据、结果或临时痕迹。已认领但凭据缺失、执行中断、批意图损坏、派出却不知是否启动，均不得仅凭没有文件、停止通知或执行器消失结案。缺结果但回收已证实可记阻塞，不能 `complete`。手工核实旧宿主、每个进程身份和后代、目录、写者、外部副作用，原件不变，不操作旧 PID。
+
+对凭据身份、终态、退出码和进程组回收均已核实的 `finished/stopped` 批次，`progress`、`finish`、`exit` 遇到同号 PID 时只读核对同次开机的 `start_ticks`。仅启动时刻不同才能排除原进程；原身份仍在或无法核实时阻塞。这不替代宿主终态核对。未终态和人工清查不适用该例外，不得凭旧 PID 操作进程。
+
+仅在用户明确确认后，`resume` 或 `archive-cancelled` 顶层传 `user_confirmation`。`exits` 内每个命令批次，除前述消息公共字段和 v2 退出字段外，均传旧 `boot_id`、`identity_audit`、独立 `process_audit`、`process_state:"absent"` 以及两个映射：
+
+- `command_digests`：全部命令编号到各自授权对象的规范摘要。批次和命令摘要用 Python `json.dumps(obj, sort_keys=True, allow_nan=False).encode()` 的 SHA-256；保留数值类型，批次原像是 `batch` 或 `stopped_batch`。
+- `inventory`：请求目录内每个文件名到原始字节 SHA-256，包括 `.batch.json`、每条 `<命令编号>.json`、`<命令编号>.results.jsonl`、`<阶段>.md` 和所有异常目录项。预期文件不存在也必须列出，值为 JSON `null`。例如某个缺件的字段为 `"unit.results.jsonl":null`。可用 `stamp` 取得逐文件值。脚本核对可读批凭据和各命令凭据；同次开机任何登记 PID 尚在、身份不明、链接或目录冲突时都阻塞。开机变化依赖独立清查，不能用新系统上同号 PID 推断旧进程。人工记录只用于退出对账，不作通过凭据。
+
+### v1 命令凭据损坏或未终态时如何补证
 
 `exit` 和 `finish` 始终要求原执行器的正常终态证明。仅限人工 `resume` 或 `archive-cancelled`：若命令凭据缺失、原件无法解码，或仍为 `starting`、`running` 等非终态，先单独向用户说明缺口并完成下列核实。不能把旧凭据当作退出证明，不能修改或删除原件。未获明确确认、执行仍存活、身份不明、任务或路径冲突、进程组与副作用未排除时必须阻塞。
 
