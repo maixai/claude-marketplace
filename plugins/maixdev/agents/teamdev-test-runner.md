@@ -1,7 +1,7 @@
 ---
 name: teamdev-test-runner
 description: 仅供 teamdev 调度，独立采集基线，验证测试判别力、单元结果与最终全量回归。
-model: sonnet
+model: haiku
 background: true
 tools: Read, Grep, Glob, Write, Edit, SendMessage, ToolSearch, mcp__plugin_maixdev_context7__resolve-library-id, mcp__plugin_maixdev_context7__query-docs, mcp__plugin_maixdev_tavily__tavily_search, mcp__plugin_maixdev_tavily__tavily_extract, WebSearch, WebFetch, Bash, mcp__chrome-devtools__*
 ---

@@ -1,7 +1,7 @@
 ---
 name: teamdev-task-planner
 description: 仅供 teamdev 调度，把已批准方案拆成可逐一验收的测试先行单元并安排 E2E。
-model: opus
+model: fable
 background: true
 tools: Read, Grep, Glob, Write, Edit, SendMessage, ToolSearch, mcp__plugin_maixdev_context7__resolve-library-id, mcp__plugin_maixdev_context7__query-docs, mcp__plugin_maixdev_tavily__tavily_search, mcp__plugin_maixdev_tavily__tavily_extract, WebSearch, WebFetch
 ---
