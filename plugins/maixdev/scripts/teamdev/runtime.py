@@ -88,6 +88,13 @@ def path(raw, directory=False):
     return p
 
 
+# Isolated CLI mode must never resolve a helper from the workspace.
+_progress_spec = importlib.util.spec_from_file_location(
+    'teamdev_progress', path(str(Path(__file__).resolve().with_name('progress.py'))))
+progress = importlib.util.module_from_spec(_progress_spec)
+_progress_spec.loader.exec_module(progress)
+
+
 def directory(raw):
     p = path(raw, True)
     check(p.is_dir(), 'missing directory')
@@ -168,6 +175,13 @@ def read_state(task):
     checksum = s.pop('checksum')
     check(type(s['schema']) is int and s['schema'] in (1, 2) and checksum == digest(s)
           and s['task_dir'] == str(task) and s['phase'] in set(NEXT) | END, 'unknown or damaged control record')
+    if 'progress' in s:
+        p = s['progress']
+        check(s['schema'] == 2 and type(p['version']) is int and p['version'] == 1
+              and type(p['revision']) is int and 0 <= p['revision'] <= s['revision']
+              and isinstance(p['completed'], dict) and isinstance(p['units'], list)
+              and (s['phase'] not in {'baseline', 'test', 'red', 'develop', 'verify', 'final', 'code-review', 'summary'}
+                   or p['units'] and s['plan_handed_off']), 'invalid task progress record')
     legacy = {'command', 'stopped_command'}
     batch = {'batch', 'stopped_batch', 'batch_sha256', 'interaction', 'supplements'}
     for q in s['pending'].values():
@@ -196,7 +210,8 @@ def initial(root, task, session, workspace, boot):
              session_id=session, session_generation=1, phase='requirements', unit=None, approval=None,
              boot_id=boot, monitor_generation=0, monitor=None, monitor_failures=0, pending={}, history={},
              roles={}, retired=[], generations={r: 1 for r in ROLES}, retries={}, recoveries={}, protected=[], main_files={},
-             route_checks=[], events=[], plan_handed_off=False, frozen_tests=None)
+             route_checks=[], events=[], plan_handed_off=False, frozen_tests=None,
+             progress=dict(version=1, revision=0, units=[], completed={}, invalidated=[], prior_plans=[]))
     for p in indexes(root, s):
         check(not path(str(p)).exists(), 'session, workspace or task already registered')
     task.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -252,7 +267,9 @@ def permitted(s, role, rid, raw):
     if role == 'main':
         check(p.suffix == '.md' and p.relative_to(task).parts[0] not in
               {'.runtime', 'verification', 'reviews', 'research', 'issues', 'architecture.md'}
-              and (rel != 'tasks.md' or s['plan_handed_off']), 'not a Main document')
+              and (rel != 'tasks.md' or ('progress' not in s and s['plan_handed_off']))
+              and not (rel == 'summary.md' and 'F04' in s.get('progress', {}).get('completed', {})),
+              'not a Main document')
         return
     if role == RUNNER and s['schema'] == 2:
         check(rel == f"verification/{rid}/{s['phase']}.md", 'expected the exact phase report')
@@ -496,11 +513,223 @@ def reuse_baseline(s, a):
     s['plan_handed_off'] = True
 
 
+def unresolved(s):
+    check(not s['pending'] and not s['route_checks'] and not s['recoveries'], 'unresolved requests or routes')
+
+
+def frozen_assets(s):
+    frozen = stamp(s, s['protected'])
+    check(any(frozen['files'].values()), 'missing test assets')
+    return frozen
+
+
+def handoff(s, a, role):
+    # A complete result from another entry, or one superseded by a later
+    # blocked handoff, is not the current delivery, even for the same unit.
+    work = {rid: q for rid, q in s['history'].items() if q['role'] == role and q['mode'] == 'work'
+            and q.get('entry_revision') == s['progress']['entry_revision'] and q['dispatched'] is not None}
+    rid = segment(a['request_id'])
+    check(work and rid == max(work, key=lambda r: work[r]['finished_revision'])
+          and work[rid]['outcome'] == 'complete', 'missing current complete handoff')
+    q = work[rid]
+    check(q['phase'] == s['phase'] and q['unit'] == s['unit'] and q['exit'] and q['files']
+          and q['delivery'] == stamp(s, list(q['files'])), 'delivery changed or missing')
+    return q
+
+
+def summary_hash(s):
+    fingerprint, raw = artifact(Path(s['task_dir']) / 'summary.md', True)
+    check(raw and raw.decode('utf-8').strip(), 'missing or empty summary')
+    return fingerprint
+
+
+def check_decisions(s, entering=None):
+    """Recheck sealed originals, but not pre-change inputs against later development."""
+    p = s['progress']
+    done = p['completed']
+    for record in done.values():
+        check(record['plan_revision'] == p['plan_revision'] and record['plan_sha256'] == p['plan_sha256']
+              and record['approval'] == s['approval'], 'obsolete task decision')
+        for ref in record.get('batch_refs', []):
+            rid = ref['request_id']
+            check_history(s, rid, s['history'][rid])
+    if s['baseline_taken'] and s['plan_handed_off']:
+        for ref in s['baseline_refs']:
+            rid = ref['request_id']
+            check_history(s, rid, s['history'][rid])
+    if s['frozen_tests']:
+        check(stamp(s, s['protected']) == s['frozen_tests'], 'frozen tests changed')
+    if s['unit']:
+        t1, t2, t3 = progress.tasks(s['unit'])
+        if t2 in done:
+            inputs = done[t2]['inputs']
+            check(inputs == stamp(s, list(inputs['files'])), 'accepted implementation changed')
+        if (s['phase'] == 'red' and t1 in done) or (s['phase'] == 'verify' and t3 in done):
+            current_plan(s)
+    if (entering or s['phase']) in {'final', 'code-review', 'summary'}:
+        # A later unit can legitimately supersede a shared source file. Never
+        # compare a pre-change RED manifest to the final implementation.
+        delivered = {}
+        for record in sorted(done.values(), key=lambda r: r['revision']):
+            for raw in record.get('business', []):
+                delivered[raw] = record['inputs']['files'][raw]
+        if delivered:
+            check(stamp(s, list(delivered))['files'] == delivered, 'accepted business files changed; reopen the unit')
+    if 'F01' in done:
+        current_plan(s)
+    if 'F03' in done and 'request_id' in done['F03']:
+        q = s['history'][done['F03']['request_id']]
+        check(q['delivery'] == stamp(s, list(q['files'])), 'review changed')
+    if 'F04' in done:
+        check(summary_hash(s) == done['F04']['summary_sha256'], 'summary changed')
+
+
+def task_complete(s, a):
+    unresolved(s)
+    p = s['progress']
+    done, phase, unit = p['completed'], s['phase'], s['unit']
+    item, decision = text(a['item']), text(a['decision'])
+    check(s['approval'] and p['units'] and item not in done, 'unknown plan or already completed task')
+    check_decisions(s)
+    order = progress.tasks(unit) if unit else progress.FINAL
+    check(item == next((k for k in order if k not in done), None), 'unexpected task order')
+    extra = set()
+    record = dict(phase=phase, unit=unit, revision=s['revision'] + 1, entry_revision=p['entry_revision'],
+                  plan_sha256=p['plan_sha256'], plan_revision=p['plan_revision'], approval=s['approval'],
+                  task_id=s['task_id'], session_generation=s['session_generation'], phase_revision=s['phase_revision'],
+                  decision=decision, evidence=text(a['evidence']))
+    if item.endswith('-T1') or item.endswith('-T3') or item == 'F01':
+        expected = 'red' if item.endswith('-T1') else 'verify' if unit else 'final'
+        check(phase == expected, 'wrong verification phase')
+        exempt = phase == 'red' and not s['plan']['checks']
+        check(decision == ('not-applicable' if exempt else 'pass'), 'explicit verification decision required')
+        extra.add('not_applicable' if exempt else 'batch_refs')
+        gate(s, dict(a, phase='develop' if exempt else phase))
+        if phase == 'red':
+            s['frozen_tests'] = frozen_assets(s)
+            record['frozen_tests'] = s['frozen_tests']
+        record['verification'] = context(s)
+    elif item.endswith('-T2'):
+        check(phase in {'red', 'develop'}, 'not an implementation handoff')
+        if phase == 'red':
+            check(decision == 'no-change' and s['plan']['checks'] and text(a['counterexample_ref']),
+                  'counterexample required for direct verification')
+            extra.add('counterexample_ref')
+            inputs = list(s['plan']['files'])
+        else:
+            initial = p['develop_inputs']
+            inputs = list(initial['files'])
+            if decision == 'no-change':
+                check(text(a['no_change_ref']) and stamp(s, inputs) == initial and not any(
+                    q.get('entry_revision') == p['entry_revision'] and q['mode'] == 'work'
+                    and q['dispatched'] is not None for q in s['history'].values()), 'unverified no-change decision')
+                extra.add('no_change_ref')
+            else:
+                check(decision == 'pass', 'implementation approval required')
+                q = handoff(s, a, DEV)
+                business = [raw for raw in q['files'] if Path(s['workspace']) in Path(raw).parents
+                            and Path(s['task_dir']) not in Path(raw).parents]
+                check(business, 'missing business delivery')
+                record['business'] = business
+                inputs.extend(business)
+                extra.add('request_id')
+        record['inputs'] = stamp(s, inputs)
+    else:
+        check(decision == 'pass', 'explicit final approval required')
+        if item == 'F02':
+            check(phase == 'final', 'reconcile before code review')
+        elif item == 'F03':
+            check(phase in {'final', 'code-review'} and text(a['user_ref']), 'missing user decision')
+            extra.add('user_ref')
+            if phase == 'code-review':
+                q = handoff(s, a, CODE)
+                for raw in q['files']:
+                    _, report = artifact(Path(raw), True)
+                    check(report and report.decode('utf-8').strip(), 'missing or empty code review')
+                text(a['resolution_ref'])
+                extra.update(('request_id', 'resolution_ref'))
+        else:
+            check(phase == 'summary' and not s['monitor'] and a['summary_sha256'] == summary_hash(s),
+                  'summary not ready for handoff')
+            extra.add('summary_sha256')
+            s['main_files'] = {}
+    fields(a, COMMON | {'item', 'decision', 'evidence'} | extra)
+    record.update({key: a[key] for key in extra})
+    done[item] = record
+    p['revision'] = record['revision']
+
+
+def progress_phase(s, a, old, new):
+    p = s['progress']
+    p['entry_revision'] = s['revision'] + 1
+    if not p['units']:
+        return
+    if new in {'requirements', 'design'}:
+        progress.invalidate(s, a, start=0)
+        s['plan_handed_off'] = False
+        return
+    if new == 'plan':
+        p['prior_plans'].append({k: p[k] for k in ('plan_sha256', 'plan_revision', 'units')})
+        p.update(units=[], completed={})
+        for key in ('plan_sha256', 'plan_revision', 'before_sha256', 'before_marker', 'after_sha256', 'develop_inputs'):
+            p.pop(key, None)
+        return
+    done = p['completed']
+    unit = s['unit']
+    if new == 'test':
+        target = segment(a['unit'])
+        if old in {'baseline', 'plan'} or (old == 'verify' and target != unit):
+            check(target == progress.next_unit(p), 'expected the first unfinished unit')
+            if old == 'verify':
+                check(unit + '-T3' in done and done[unit + '-T3']['batch_refs'] == a['batch_refs'],
+                      'current verification not accepted')
+        else:
+            check(target in {row['id'] for row in p['units']}, 'unplanned rework unit')
+            progress.invalidate(s, a, target)
+            s['frozen_tests'] = None
+            return
+    elif new == old and new in {'red', 'verify', 'final'}:
+        progress.invalidate(s, a, unit, 3 if new == 'verify' else 1)
+        if new == 'red':
+            s['frozen_tests'] = None
+    elif new == 'develop':
+        target = segment(a['unit']) if old == 'final' else unit
+        check(target + '-T1' in done, 'test development not accepted')
+        if old == 'red':
+            check(target + '-T2' not in done, 'reopen before changing a sealed implementation')
+        else:
+            progress.invalidate(s, a, target, 2)
+        # A later unit may have created a previously absent protected file.
+        # Preserve every asset that existed at T1; check_decisions also checks
+        # the entire current freeze against disk, including the newer files.
+        frozen = done[target + '-T1']['frozen_tests']['files']
+        check(all(s['frozen_tests']['files'].get(raw) == value for raw, value in frozen.items() if value is not None),
+              'accepted test assets changed; reopen tests')
+        inputs = s['plan'] or p['develop_inputs']
+        p['develop_inputs'] = stamp(s, list(inputs['files']))
+    elif new == 'verify':
+        check(unit + '-T2' in done, 'implementation not accepted')
+        if old == 'red':
+            check(a['counterexample_ref'] == done[unit + '-T2']['counterexample_ref'], 'counterexample changed')
+    elif new == 'final':
+        check(progress.next_unit(p) is None and done[unit + '-T3']['batch_refs'] == a['batch_refs'],
+              'unfinished units or changed verification references')
+    elif new in {'code-review', 'summary'}:
+        check('F02' in done and done['F01']['batch_refs'] == a['batch_refs']
+              and ('F03' in done) == (new == 'summary'), 'final decisions missing or changed')
+    if old == 'red' and new in {'develop', 'verify'}:
+        accepted = done[unit + '-T1']
+        check(accepted.get('batch_refs') == a.get('batch_refs')
+              and accepted.get('not_applicable') == a.get('not_applicable'), 'red references changed')
+    check_decisions(s, entering=new)
+
+
 def phase_v2(s, a, old, new):
     if 'not_applicable' in a:
         check(old == 'red' and new == 'develop' and not s['plan']['checks'], 'unexpected exemption')
     if new == old:
-        check(new in VERIFICATION and s['approval'] and text(a['reopen_ref']), 'invalid phase reopening')
+        check((new in VERIFICATION or ('progress' in s and new == 'develop'))
+              and s['approval'] and text(a['reopen_ref']), 'invalid phase reopening')
         if new == 'baseline':
             current_plan(s)
     if new == 'plan':
@@ -560,13 +789,16 @@ def phase_v2(s, a, old, new):
 
 def phase(s, a):
     old, new = s['phase'], a['phase']
-    check(not s['pending'] and not s['route_checks'] and not s['recoveries'], 'unresolved requests or routes')
+    unresolved(s)
     check(new in NEXT[old] or new in {'requirements', 'design'}
+          or ('progress' in s and old == new == 'develop')
           or (s['schema'] == 2 and new == old and old in VERIFICATION)
           or (s['schema'] == 2 and old == 'plan' and new == 'test' and s['baseline_taken']),
           'invalid phase transition')
     evidence = text(a['evidence'])
     check(new in WORK or not s['monitor'], 'stop monitoring before a human gate or summary')
+    if 'progress' in s:
+        progress_phase(s, a, old, new)
     if s['schema'] == 2:
         phase_v2(s, a, old, new)
     if new in {'requirements', 'design'}:
@@ -579,8 +811,7 @@ def phase(s, a):
         s.update(unit=segment(a['unit']), frozen_tests=None)
     if old == 'red' and new in {'verify', 'develop'}:
         check(s['protected'], 'missing test inventory')
-        s['frozen_tests'] = stamp(s, s['protected'])
-        check(any(s['frozen_tests']['files'].values()), 'missing test assets')
+        s['frozen_tests'] = frozen_assets(s)
     if new in {'develop', 'verify', 'final'}:
         check(s['frozen_tests'] and stamp(s, s['protected']) == s['frozen_tests'], 'frozen tests changed')
     event = dict(phase=new, evidence=evidence, approval=s['approval'], unit=s['unit'])
@@ -649,6 +880,13 @@ def request(s, a):
              step=segment(a['step']), input_id=text(a['input_id']), phase=s['phase'], unit=s['unit'],
              # Keep the monitor's numeric deadline inactive until actual dispatch.
              acked=False, dispatched=None, deadline=sys.float_info.max, progress=[], files={}, session_id=s['session_id'])
+    if 'progress' in s:
+        p = s['progress']
+        sealed = {'red': 'T1', 'develop': 'T2', 'verify': 'T3', 'final': 'F01', 'code-review': 'F03'}.get(s['phase'])
+        if sealed:
+            item = s['unit'] + '-' + sealed if s['unit'] else sealed
+            check(item not in p['completed'], 'task sealed; advance or reopen explicitly')
+        q['entry_revision'] = p['entry_revision']
     if mode == 'consult-readonly':
         check(role in REVIEWS and ARCH in s['roles'], 'consult requires a reviewer and architect')
         q.update(peer_id=s['roles'][ARCH], peer_generation=s['generations'][ARCH], frozen_review=text(a['evidence']))
@@ -1250,6 +1488,9 @@ def update_request(root, s, a, now):
         outcome = a['outcome']
         check(outcome in {'complete', 'blocked', 'need-info'}, 'invalid outcome')
         q['exit'] = proof(s, q, a)
+        if ('progress' in s and role in {DEV, CODE} and q['mode'] == 'work'
+                and outcome == 'complete' and q['files']):
+            q['delivery'] = stamp(s, list(q['files']))
         if q.get('peer_id'):
             q['peer_exit'] = text(a['peer_exit'])
         if q['mode'] == 'check-route' and outcome != 'complete':
@@ -1326,6 +1567,13 @@ def change(root, s, a, now):
     action = a['action']
     if action == 'phase':
         phase(s, a)
+    elif action == 'task-complete':
+        check('progress' in s, 'unmanaged task')
+        task_complete(s, a)
+    elif action == 'sync-progress':
+        fields(a, COMMON)
+        check('progress' in s and s['progress']['units'], 'no managed plan')
+        check_decisions(s)
     elif action == 'main-files':
         s['main_files'] = grants(s, 'main', '', a['files'])
     elif action == 'protect':
@@ -1350,6 +1598,12 @@ def change(root, s, a, now):
     elif action == 'close':
         check(not s['pending'] and not s['monitor'] and s['phase'] in {'summary', 'cancelled'},
               'close requires a finished task with no active work')
+        if 'progress' in s and s['phase'] != 'cancelled':
+            unresolved(s)
+            p = s['progress']
+            check(not progress.next_unit(p) and all(k in p['completed'] for k in progress.FINAL),
+                  'missing final acceptance')
+            check_decisions(s)
         for role in list(s['roles']):
             retire(s, role)
         s.update(phase='closed', main_files={})
@@ -1357,13 +1611,45 @@ def change(root, s, a, now):
         update_request(root, s, a, now)
 
 
+PROGRESS_ACTIONS = {'phase', 'request', 'authorize-batch', 'dispatched', 'ack', 'add-files', 'protect',
+                    'task-complete', 'sync-progress', 'resume', 'close'}
+
+
+def document(s, a):
+    if 'progress' not in s or a['action'] not in PROGRESS_ACTIONS or s['phase'] in END:
+        return None
+    if a['action'] == 'phase' and s['phase'] == 'plan' and a['phase'] in {'baseline', 'test'}:
+        doc = progress.Document(s, artifact, track, check)
+        doc.register(s, a)
+        return doc
+    if not s['progress']['units']:
+        return None
+    doc = progress.Document(s, artifact, track, check)
+    pending = doc.inspect() == 'pending'
+    if a['action'] == 'resume' and 'defer_progress' in a:
+        check(pending and a['defer_progress'] is True, 'expected a pending projection for deferred recovery')
+        # reconcile has already checked the old owner and execution exits. The
+        # new owner needs to invalidate damaged evidence, not publish it first.
+        s['events'][-1]['defer_progress'] = True
+        return None
+    if pending:
+        check(a['action'] in {'sync-progress', 'resume'} or
+              (a['action'] == 'phase' and text(a.get('reopen_ref'))), 'progress pending; reconcile before continuing')
+        if a['action'] == 'resume':
+            check_decisions(s)
+    elif a['action'] in {'request', 'dispatched', 'authorize-batch'}:
+        check_decisions(s)
+    return doc
+
+
 def preflight(root, task, session, a):
     action = a['action']
-    if action not in {'phase', 'request', 'authorize-batch', 'checkpoint', 'progress', 'finish', 'exit',
-                      'resume', 'archive-cancelled'}:
+    original = {'phase', 'request', 'authorize-batch', 'checkpoint', 'progress', 'finish', 'exit',
+                'resume', 'archive-cancelled'}
+    if action not in original | PROGRESS_ACTIONS:
         return None
     s = read_state(task)
-    if s['schema'] == 1:
+    if s['schema'] == 1 or (action not in original and ('progress' not in s or s['phase'] in END)):
         return None
     registered(root, s)
     check(s['revision'] == a['expected_revision'] and (s['phase'] not in END or
@@ -1373,15 +1659,26 @@ def preflight(root, task, session, a):
     markers = {}
     token = PREFLIGHT.set(markers)
     try:
+        revision = s.get('progress', {}).get('revision')
         if action in {'resume', 'archive-cancelled'}:
             reconcile(root, s, a, session, boot, now)
+            doc = document(s, a)
         else:
             check(session == s['session_id'], 'wrong session')
             current(s, boot, now)
+            doc = document(s, a)
             change(root, s, a, now)
+            if action == 'phase' and doc and doc.target is not None:
+                # Only a real rollback may supersede a pending projection. Even
+                # with a reopen reference, a forward transition must not pass.
+                lost = s['progress']['invalidated']
+                check(lost and lost[-1]['revision'] == s['revision'] + 1, 'pending progress requires invalidation')
+                check_decisions(s)
+        if doc and revision != s['progress']['revision']:
+            doc.prepare()
     finally:
         PREFLIGHT.reset(token)
-    return before, boot, now, s, markers
+    return before, boot, now, s, markers, doc
 
 
 def apply(a):
@@ -1402,7 +1699,18 @@ def apply(a):
     task = path(a['task_dir'], True)
     if action in {'status', 'stamp'}:
         s = read_state(task)
-        return s if action == 'status' else stamp(s, a['files'])
+        if action == 'stamp':
+            return stamp(s, a['files'])
+        if 'progress' in s and s['progress']['units']:
+            try:
+                s['progress_status'] = progress.Document(s, artifact, track, check).inspect()
+            except (Invalid, OSError, UnicodeError):
+                s['progress_status'] = 'conflict'
+            try:
+                check_decisions(s)
+            except (Invalid, OSError, ValueError, KeyError):
+                s['progress_status'] = 'invalid-evidence'
+        return s
     session, root = text(a['session_id']), store()
     check(type(a['expected_revision']) is int, 'expected integer revision')
     prepared = preflight(root, task, session, a)
@@ -1419,7 +1727,7 @@ def apply(a):
             check(s['phase'] != 'closed' and (s['phase'] != 'cancelled'
                   or action in {'exit', 'launched', 'close', 'archive-cancelled'}), 'task closed or cancelled')
             if prepared:
-                before, checked_boot, checked_at, proposal, markers = prepared
+                before, checked_boot, checked_at, proposal, markers, doc = prepared
                 check(boot == checked_boot and now >= checked_at and digest(s) == before,
                       'control record changed during preflight')
                 for (p, folder), value in markers.items():
@@ -1439,15 +1747,26 @@ def apply(a):
                 current(s, boot, now)
                 change(root, s, a, now)
         s.update(revision=s['revision'] + 1, updated=now)
-        save(task / '.runtime' / 'state.json', dict(s, checksum=digest(s)))
-        if action in {'init', 'resume'}:
-            for p in indexes(root, s):
-                save(p, owner(s))
-            if previous and previous != indexes(root, s)[0]:
-                previous.unlink()
-        elif action in {'close', 'archive-cancelled'}:
-            for p in indexes(root, s):
-                p.unlink()
+        syncing = prepared and doc and doc.target is not None
+        try:
+            save(task / '.runtime' / 'state.json', dict(s, checksum=digest(s)))
+            if action in {'init', 'resume'}:
+                for p in indexes(root, s):
+                    save(p, owner(s))
+                if previous and previous != indexes(root, s)[0]:
+                    previous.unlink()
+            elif action in {'close', 'archive-cancelled'}:
+                for p in indexes(root, s):
+                    p.unlink()
+        except (Invalid, OSError) as exc:
+            if syncing:
+                raise Invalid('state may be committed; check status and ownership before continuing; do not replay') from exc
+            raise
+        if syncing:
+            try:
+                doc.publish()
+            except Exception as exc:
+                raise Invalid('state committed; check status and reconcile progress before continuing; do not replay') from exc
         return s
 
 

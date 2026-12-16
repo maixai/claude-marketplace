@@ -25,9 +25,58 @@ TEAMDEV_JSON
 - `observation` 加 `session_id, agent_id`：返回本会话真实 `SubagentStart` 观察的 `session_id, agent_id, agent_type`，缺失即不能绑定。
 - `stamp` 加 `task_dir, files`：`files` 为非空的精确绝对文件名数组，返回 `files`（路径到 SHA-256，缺失为 `null`）及总 `fingerprint`。不展开目录和模式。每轮重新枚举实际变更、未跟踪项和删除项，以前后清单并集核验。只覆盖获准非敏感文件；不同版本分别留存，不以指纹代替测试结论。
 
+## 登记任务清单
+
+新建任务使用 `progress.version=1` 记录逐项断点；不能仅凭批次版本 `schema=2` 判断。旧记录没有顶层 `progress` 时，保持原有操作，不添加字段、不重新登记或改写旧清单。请求内的 `progress` 和命令 `checkpoint` 只用于交接和计时，不代表任务完成。
+
+1. Planner 按[任务模板](../templates/tasks.md)写入一个初始修订 `<!-- teamdev-progress: 0 -->`、连续的 `## U01 标题` 等单元、各自的依赖行和 T1–T3，再写 `## 最终验收` 下的 F01–F04。所有复选框保持未选，禁止重复、漏项或附加其他格式的复选框，包括代码示例。使用受限 Markdown，除模板的单行版本、依赖标记外不写原始 HTML；每个任务都必须在可见正文中。
+2. Main 逐项核实与批准方案相符，检查实际依赖和顺序。对核对过的 `tasks.md` 原始字节取 SHA-256。在 `plan → baseline` 或复用基线的 `plan → test` 上，除原有字段外传 `tasks_sha256`（该文件的摘要，不是项目输入总指纹）。不符合格式、摘要不符时停止，按计划权限退回修订。不得把 `tasks.md` 加入项目测试输入。
+3. 交接后由[进度模块](../../../scripts/teamdev/progress.py)维护复选框和文件头修订。文件头表示**最近一次计划登记或勾选变化的修订**，不跟随请求、监测等每次状态写入。批次与证据查控制记录和报告。保持独占，勿同时用外部编辑器改动计划；脚本锁只能串行化配合持锁的操作。
+
+## 逐项提交与同步
+
+已登记清单时，每个任务满足[完成判据](validation.md)即提交一次 `task-complete`。使用每次变更的四个公共字段，再传 `item`、`decision`、非空 `evidence`（核实本轮业务结论的脱敏依据）及下表指定字段。不要附带 `phase`、`unit`、角色消息字段或下一阶段计划。脚本根据当前阶段和轮次检查顺序、冻结资产、证据原件及交接身份；业务是否达标由 Main 判定，不能照抄示例判通过。
+
+| `item` | 当前阶段 | `decision` | 额外字段 |
+| ------ | -------- | ---------- | -------- |
+| `U01-T1` | `red` | `pass` | `batch_refs`，同下文推进所需的完整证据。此处 `pass` 指判别力成立，不是要求 RED 命令返回零。 |
+| `U01-T1` | `red`，已批准免新增 RED | `not-applicable` | `not_applicable`，值为原批准引用。仍须冻结已有资产。 |
+| `U01-T2` | `develop` | `pass` | `request_id`，本次进入该阶段后最后一次已派发的 Developer 正式工作请求，须完整交付且文件未变。 |
+| `U01-T2` | `red`，已有行为满足 | `no-change` | `counterexample_ref`，T1 已提交且存在实测对照，之后直接进 `verify`。 |
+| `U01-T2` | `develop`，无需修改 | `no-change` | `no_change_ref`，本轮未派发正式工作且入口文件未变。 |
+| `U01-T3` | `verify` | `pass` | `batch_refs`，当前单元全部验证依据。 |
+| `F01` | `final` | `pass` | `batch_refs`，最终全量依据。 |
+| `F02` | `final` | `pass` | 无；`evidence` 指向基线和 AC 对账结论。 |
+| `F03` | `final`，用户决定不审 | `pass` | `user_ref`，明确决定的交互依据。 |
+| `F03` | `code-review` | `pass` | `user_ref`、当前审查的 `request_id`、选修处理结论 `resolution_ref`。有待修项先返工，不提前登记。 |
+| `F04` | `summary` | `pass` | `summary_sha256`，已核对非空总结的原始字节摘要。停监测后提交，提交后不再改总结。 |
+
+例如 U01 的业务交付已核实，单独提交 T2：
+
+```json
+{"action":"task-complete","task_dir":"/docs/maixdev/teamdev/order-01","session_id":"S1","expected_revision":55,"item":"U01-T2","decision":"pass","request_id":"U01-dev-1","evidence":"decisions/u01.md#implementation"}
+```
+
+使用真实的当前单元 ID。核对 `progress.completed` 中该项的决定和依据，并确认 `tasks.md` 对应行已变为 `[x]`。再按下文提交 `phase`，原有字段仍须提供，包括与已提交决定一致的 `batch_refs`、`counterexample_ref` 或 `not_applicable`。当前单元 T3 通过后按 `progress.units` 顺序选择首个尚未完成的单元；全部通过才进 `final`。F01、F02 各自提交后等用户决定；选审查先进入 `code-review`，不审则直接提交 F03。两条路径都在 F03 后才进 `summary`。
+
+### 同步失败或异常退出
+
+运行时先提交 `.runtime/state.json`，再原子替换 `tasks.md` 并回读。**调用失败不代表尚未提交。** 查 `status`，对照 `progress.units`、`progress.completed`、`progress.invalidated`、当前 `phase`、`unit`、在途请求及原件，按 `progress_status` 处理：
+
+- `synced`：清单已是目标版本。按当前 `progress.completed` 的键数统计已完成项，总数为 `progress.units` 的单元数 × 3 + 4。用 `pending`、本轮 `history`、阻塞原因及 `progress.invalidated` 区分执行中、阻塞、失效和未开始。若当前项已提交，只准备下一步；上次命令没有返回也不能重派。尚未提交的项先查本轮交付，再决定补核验还是继续工作。
+- `pending`：状态已提交，文档仍是可核实的上一版。按[恢复协议](coordination.md)确认身份、文件及证据有效后，当前所有者用 `sync-progress`（只传四个公共字段）补同步；跨会话由正常 `resume` 接管并同步。重新查 `status` 确认一致，不要再次提交原操作。
+- `conflict` 或 `invalid-evidence`：计划、清单或依据不能核实。先停止派工，检查变化、影响和副作用。不要手改勾选、复制旧文件覆盖现场或凭勾选跳过验收。需要返工时按原阶段规则重新打开相应工作；无法确定安全范围时交用户决定。
+
+**中断后既欠同步又丢失验收依据时**，`status` 可能只显示 `invalid-evidence`。核实清单仍是 `progress.before_sha256` 对应的原文件、旧执行已退出且依据确实不可恢复后，不补勾：
+
+1. 同会话直接处理返工。跨会话仅在正常 `resume` 的核验条件均满足时，额外传 `defer_progress:true`，只接管并暂缓写清单，不能据此派工。若清单已同步则不传此字段。
+2. 用原协议允许的返工 `phase`，另传 `reopen_ref` 说明证据损坏、影响和处置依据。例如当前在 `red`，T1 依据已丢失，可带新 `plan`、`evidence`、`reopen_ref` 重开 `red`。必须确实撤销失效决定并通过其余证据核验，才能直接写入返工后的清单。不能借 `reopen_ref` 向前推进或重放命令。无法安全返工时保留现场并报告。
+
+自动补写只适用于所有权索引完整、计划正文未变且可确认上次写入位置的活动任务。已取消或关闭不补写。`status` 本身不修改状态或文件。
+
 ## 阶段与文件
 
-`phase` 操作加 `phase`（目标阶段）、`evidence`（非空的版本、指纹和事实依据引用）。仅在对应业务门槛真正通过、无未结请求或待恢复路由后推进；先提交再同步进度。正常顺序如下。
+`phase` 操作加 `phase`（目标阶段）、`evidence`（非空的版本、指纹和事实依据引用）。仅在对应业务门槛真正通过、无未结请求或待恢复路由后推进。启用逐项进度时，先完成当前项的独立提交和清单同步，再提交 `phase`；阶段切换本身不算任务通过。正常顺序如下。
 
 ```text
 requirements → design → review → approval → plan → baseline
@@ -37,7 +86,7 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 
 - 设计修订回 `design`，需求变动回 `requirements`，清除当前批准与冻结依据。首轮必须审查；人工修订后仅在用户明确不重审且无已知 Major 时可从 `design` 直接到 `approval`。进入 `plan` 必传 `approval`，引用实际人工批准和同版设计指纹。进入 `baseline` 表示 Main 接管计划。
 - 进入 `test` 必传 `unit`，包括修订同一单元时。`baseline` 或 `test` 用 `protect` 加 `files` 登记全部受保护项目文件（含共置测试、数据、辅助文件、快照、判定配置，逐项列绝对路径，可先登记待建文件）。保护累积，不得漏列非典型文件名。`red → develop` 时冻结，已有行为经有效反例对照可 `red → verify`。`verify` 或 `final` 可回 `develop` 修业务；修测试从 `test` 重开；用户选修的审查项也重开 `test`，重新验证。交接发现冻结内容变化不得继续。
-- `main-files` 加 `files` 整体替换 Main 精确清单（空数组撤权，每次切阶段清空）。只列任务目录内本人负责的 Markdown，如 `requirements.md`、`decisions/`、`snapshots/` 中的独立文件、交接后的 `tasks.md` 和 `summary.md`。各版快照与历史原件不得覆盖。Main 不写角色目录或项目文件。
+- `main-files` 加 `files` 整体替换 Main 精确清单（空数组撤权，每次切阶段清空）。只列任务目录内本人负责的 Markdown，如 `requirements.md`、`decisions/`、`snapshots/` 中的独立文件和 `summary.md`。新计划交接后由脚本独占同步 `tasks.md`，不把它加入 `main-files`，不由 Main 或角色手工编辑。只有不含逐项协议的旧任务才沿用原有交接后写入方式。各版快照与历史原件不得覆盖。Main 不写角色目录或项目文件。
 - 正式请求的 `files` 也必须是绝对文件名数组。Architect 在 `design` 写 `architecture.md` 和 `research/` 下指定产物；三名 Reviewer 在 `review` 各写 `reviews/<版本>/<requirements、impact 或 feasibility>.md`；Planner 在 `plan` 写 `tasks.md`；测试作者在 `test` 只写已保护项目文件及 `issues/<编号>/decision-<版>.md`；Developer 在 `develop` 只写未受保护的业务文件及 `issues/<编号>/question.md`。Runner 在 `baseline/red/verify/final` 只写 `verification/<请求编号>/` 内的指定 Markdown，JSON 凭据只归执行器。Code Reviewer 在 `code-review` 写 `reviews/code-<轮次>.md`。
 - 新文件由角色先说明用途，Main 核实归属和范围，测试资产先 `protect`，再 `add-files` 加 `request_id, files`；通知角色复核后再写。目录、模式不能放行；身份、阶段、只读、保护规则优先于清单。遇到符号链接、硬链接别名、路径漂移或身份冲突即停。Hook 对合法编辑不输出额外授权，对违规编辑输出 `deny`。它不覆盖 Bash、其他写工具或同用户进程；仍须核对实际变更。
 
@@ -66,7 +115,7 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 `phase` 进入 `baseline/red/verify/final` 时另传 `plan`。以下为附加字段示意；实际用独立的批准清单，不能从本次输出反推。`conditions` 引用已核实的环境、各项 AC、独立预期、入口、判据和授权条件。`files` 列全部有关项目文件（含缺失项、测试、配置），不列进度文档；`dirs` 列所有命令目录。脚本转换为文件摘要和目录身份映射，返回 `phase_revision`、`scope` 和 `unit`，全局两阶段为 `project/null`。测试项逐项列 `suite,test,attempts`，构建和浏览器项 `cases=[]`，浏览器项 `command=null`。
 
 ```json
-{"phase":"baseline","evidence":"approval-v1","plan":{"input_id":"v1","files":["/work/product/asset"],"dirs":["/work/product"],"conditions":"approved-plan-v1#checks","checks":[{"id":"AC1","command":"unit","kind":"test","cases":[{"suite":"core","test":"case-a","attempts":1}]},{"id":"AC2","command":"package","kind":"build","cases":[]}]}}
+{"phase":"baseline","evidence":"approval-v1","tasks_sha256":"替换为已核对的初始清单摘要","plan":{"input_id":"v1","files":["/work/product/asset"],"dirs":["/work/product"],"conditions":"approved-plan-v1#checks","checks":[{"id":"AC1","command":"unit","kind":"test","cases":[{"suite":"core","test":"case-a","attempts":1}]},{"id":"AC2","command":"package","kind":"build","cases":[]}]}}
 ```
 
 1. `request` 用 `mode=work`、同一 `input_id`、唯一新文件 `verification/<请求编号>/<阶段>.md` 的绝对路径，不得 `add-files`。纯浏览器请求另传 `interaction:[检查编号]`，只含浏览器项，不登记命令；混合批次不传 `interaction`，在 `checks` 中列浏览器编号。先读[受控执行](runner.md)，禁止附密钥。
@@ -77,11 +126,13 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 
 ### v2 返工与补验
 
+启用逐项进度时，先核实依赖和额外影响，按[失效规则](validation.md)回退对应阶段，`evidence` 说明原因和范围。`develop` 已提交 T2 但尚未进 `verify` 时，重做实现用同阶段 `phase=develop` 和 `reopen_ref`，不直接重派。确认失效项已从 `progress.completed` 移入 `progress.invalidated`，相应复选框已恢复为 `[ ]`。保留仍有效的独立单元，完成返工后跳过这些单元。计划外影响未查清时不推进；需要重规划时按原审批路径重新交接新清单，保留旧版依据。
+
 - 首次 `baseline → test` 后，状态保留 `baseline_ref`（`phase_revision, plan_sha256, input_stamp`）、`baseline_refs`（原 `batch_refs`）及 `events` 中对应的改动前计划。业务改动后禁止重新执行 `baseline` 冒充改动前状态。若退回需求或设计并重新审批、排期，进入 `plan` 后可直接申请 `phase=test`，除 `unit, evidence` 外，原样传 `baseline_ref`、以 `baseline_refs` 原值传 `batch_refs`，另传 `baseline_scope, scope_ref`。首次排期不得走这条路径。
 - `baseline_scope` 按重新批准的范围列出全部仍需比对改动前行为的 `files, dirs, checks, conditions`，格式同进入基线时的 `plan`，但不传 `input_id`。文件、目录和检查只能取原范围或其子集，检查定义及条件不得变。`scope_ref` 引用 Main 逐项比对新旧计划、环境、输入变更及新增能力的依据。脚本复核原输入清单指纹、原批引用和所有原件，不拿当前工作区重新计算改动前内容。原件变动或范围有缺口必须阻塞并回设计核实。沿用基线不清除已处理单元、保护清单和重试计数，也不免重新执行当前单元和终版验证。
 - `verify → test` 更换 U 时须交齐当前 U 的 `batch_refs`。修订同一 U 的测试或退回业务修改时不假造通过引用；从全局阶段回退只能指定已有 U。`baseline/red/verify/final` 无在途请求、无待恢复事项且原批准仍有效时，可带新的 `plan` 和 `reopen_ref` 同阶段重开；即使输入相同也不能复用旧入口的引用，不清重试计数。基线只能在项目未改时重开。审批、终版、冻结资产、环境或额外未跟踪项有变化时，先核查变更并按完整范围返工。
 - 仅在原 `blocked/need-info` 已查清退出、故障已解除、条件与副作用不变且重新获准时，用同一 `step`、新请求号，在 `request` 增加 `supplements:[{"request_id":"B1","check_ids":["AC2"],"reason":"decisions/v1#repaired"}]`。补批只能承担所列缺项，原批可引用范围见 `history.B1.exit.usable`，不能覆盖完整旧失败。缺报告时不给原批任何可用项；整批取证完整但业务仍有疑问时，不能挑选重跑。补验报告逐项对照两批；推进的 `batch_refs` 分列每批的可用项，未解冲突交 Main，不得靠换 ID 掩盖。
-- 纯文档 U 只免新增 RED 命令。进入 `plan` 时另传 `first_unit` 和 `exemptions:[{"unit":"U1","files":["/work/product/notes"],"approval_ref":"approval#docs","preservation_ref":"plan#unchanged"}]`，明确文档路径和保留行为。首个 U 获豁免时，进入 `plan` 同时传非空 `existing_tests` 项目路径数组，且至少一项实际存在；否则阻塞并回设计核实。进入 `test` 前先 `protect` 核实原有测试。此 U 进入 `red` 仍登记完整输入，`checks:[]`，不派空请求；`red → develop` 传 `not_applicable`，值须等于该 U 的 `approval_ref`。新增、修改或漏列保护清单均不得靠豁免推进，Developer 只可写获批文档及原授权问题单。其他阶段不能用空清单。
+- 纯文档 U 只免新增 RED 命令。进入 `plan` 时另传 `first_unit` 和 `exemptions:[{"unit":"U01","files":["/work/product/notes"],"approval_ref":"approval#docs","preservation_ref":"plan#unchanged"}]`，明确文档路径和保留行为。首个 U 获豁免时，进入 `plan` 同时传非空 `existing_tests` 项目路径数组，且至少一项实际存在；否则阻塞并回设计核实。进入 `test` 前先 `protect` 核实原有测试。此 U 进入 `red` 仍登记完整输入，`checks:[]`，不派空请求；`red → develop` 传 `not_applicable`，值须等于该 U 的 `approval_ref`。新增、修改或漏列保护清单均不得靠豁免推进，Developer 只可写获批文档及原授权问题单。其他阶段不能用空清单。
 
 ## 监测与期限
 
@@ -95,7 +146,7 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 2. `exit` 加 `request_id` 和全部退出字段；只读准备失败时已观察到的 ID 另传 `agent_id` 退役。用户取消的请求在这一步归档。直通失败确认双方退出后用 `end-consult` 加 `request_id, evidence`，按上文核对路由；路由不明转人工恢复。
 3. 已证实非用户取消、已退出且完成现场核对后，`restore` 加 `request_id, not_cancelled:true, evidence`，再用**同一逻辑步骤、新请求 ID、原角色 ID** 恢复一次。再次失败须重新冻结并证实退出，才可用相同字段 `rebuild`，退役旧 ID、增加代次，重新 `ready`、`bind`、派工。尚未绑定的失败准备不能假造原 ID。每角色每未结步骤累计最多两次重建；查看 `recoveries, retries`，不能换号绕过。
 4. 人工 `resume` 仅在原会话确已失效或系统启动、时钟变化并已对账时使用。普通同会话继续直接核对现有状态。传新 `session_id`、原 `expected_revision, task_dir, workspace, previous_session_id`，`owner_exit` 引用旧会话退出依据，`evidence` 引用审批、文件、执行和阶段复核，`exits` 按所有已派未结请求 ID 索引，每项含 `request_id, not_cancelled:true` 和全部退出字段。若未取得宿主执行 ID，所在项另传独立人工进程清查 `process_audit`，身份无法确证则不得继续。命令凭据异常须按下节专门处理。脚本归档未结记录，保留期限和累计次数，更新会话、监测及角色代次；重新核实就绪并绑定，不复用旧 ID，不重放已产生副作用的步骤。
-5. 写完总结、停止监测且所有执行已对账后 `close`（`summary` 或 `cancelled` 阶段），释放登记。关闭的任务只读，不复活。受阻或审批等待不是完成，不用 `close` 绕过核验。
+5. 正常 `close` 前，在 `summary` 写完并检查 `summary.md`、停止监测、核清全部执行。启用逐项进度时，先登记 F04，复核总结内容未变、清单已同步且所有必需项均完成，再关闭。`cancelled` 只做退出清查和关闭，不补齐完成项。关闭的任务只读，不复活。受阻或审批等待不是完成，不用 `close` 绕过核验。
 
 ### 已取消任务的人工归档
 

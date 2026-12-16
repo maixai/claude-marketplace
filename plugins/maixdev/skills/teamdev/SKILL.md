@@ -24,6 +24,13 @@ disable-model-invocation: true
 
 按 [需求模板](templates/requirements.md) 简要复述目标、非目标、保留行为、关键异常、可观察的 AC、项目边界和授权。文档根按开始时确认的工作目录解释配置（默认 `documents`，支持绝对路径、相对路径和明确的 `~/`）。追加 `maixdev/teamdev/<可读英文名-唯一后缀>/`。确认真实路径、无链接越界和名称冲突，向用户确认**本版需求及绝对留档位置**。未确认不写入、不进设计。获准后按运行操作排他登记、保存 `requirements.md` 和实际确认依据。每个任务只固定一个绝对目录。
 
+## 逐项完成与续作
+
+新任务按[运行操作](references/runtime.md)登记计划。**每完成一个复选框对应的任务，Main 立即独立提交该项的验收决定和依据，由运行时把 `tasks.md` 的 `[ ]` 改成 `[x]`。** 核对返回状态和文件后才能继续。不得等到下一阶段、单元结束或总结时集中补勾，也不能用进度表、角色 `complete` 或命令 `checkpoint` 代替。角色不自行勾选。
+
+- 每单元分三次提交：测试判别力已核实并冻结测试（T1）、业务交付已核实或确认无需改动（T2）、独立验证通过（T3）。终验四项也逐项提交，见[完成判据](references/validation.md)。返工先按影响撤销失效项。
+- `status` 只读报告已完成数、当前项、阻塞和清单差异。同步失败或中断后按[交接与恢复](references/coordination.md)先对账，不重派已完成工作。没有逐项进度协议的旧记录沿用原流程，不补写、不迁移。
+
 ## 四阶段批次验证
 
 - 对新任务（`schema=2`），`baseline`、`red`、`verify`、`final` 均按[验收协议](references/validation.md)组批。进入阶段前固定计划与输入；同阶段、同范围、同版输入、同授权边界默认只发一个 Runner 工作请求、一次 ACK、一份集中报告。能合并就选一次原生运行，否则一次授权清单内逐命令顺序执行，不在命令之间重新派工。不因终端显示截断拆分重跑。
@@ -37,7 +44,7 @@ disable-model-invocation: true
 1. `maixdev:teamdev-architect` 调研并写 [架构设计](templates/architecture.md)。冻结需求和设计原件、版本及内容指纹。涉及 API 或数据变更必须给具体设计，不只列文件清单。
 2. 同一轮并行派 `maixdev:teamdev-architecture-reviewer-requirements`、`maixdev:teamdev-architecture-reviewer-impact`、`maixdev:teamdev-architecture-reviewer-feasibility`。三人独立审同一快照，按 [审查记录](templates/review.md) 各写一份。汇齐后把 Major 交原架构师逐项处理；必要时按协议只读答疑。冻结新版，原提出者核销，其他受影响维度复审；未受影响须明确记录依据。意见未齐、缺证据或已知 Major 未关闭均不通过。争议按验收协议限次升级。
 3. 将最终文件、短摘要、影响和结论交用户。每次按人工意见修订后**先问是否重新启动架构审查**；不审记录“该版未复审”，不消除已知 Major。不论是否重审，都要用户明确批准当前内容，记录版本、指纹和可追溯的交互依据。选项倾向、自动事件和状态字段不算批准。未批准不拆任务、不写项目。需求实质改变退回需求确认；接口、数据、行为、兼容或边界改变时收回写权、修订并重新审批。已批方案内的实现细节自行处理。
-4. `maixdev:teamdev-task-planner` 依据批准快照写 [任务计划](templates/tasks.md)。检查每条 AC 和保留行为有责任单元、可抓错的测试、依赖无环、文件归属明确、关键 E2E 有时机、全量范围与设计一致。缺项退回；通过后接管 `tasks.md` 的进度更新，无额外计划审批。
+4. `maixdev:teamdev-task-planner` 依据批准快照写 [任务计划](templates/tasks.md)。检查每条 AC 和保留行为有责任单元、可抓错的测试、依赖无环、文件归属明确、关键 E2E 有时机、全量范围与设计一致。核对清单中每个单元的三个 ID、前置依赖及四个终验 ID。缺项退回；通过后登记计划并接管进度，无额外计划审批。
 5. 按 [验收协议](references/validation.md) 先由 `maixdev:teamdev-test-runner` 采集基线。**一个单元通过后才开下一个**：`maixdev:teamdev-test-developer` 写测试 → Runner 证明能抓错 → 冻结测试 → `maixdev:teamdev-developer` 写业务 → Runner 独立验收。失败按归属返工，不能让实现者改测试。每次交接比对真实文件和证据，先登记再同步进度。
 6. 全部单元通过后对最终产物跑批准范围内全量回归。逐项核对 AC 和基线后才询问是否启动 `maixdev:teamdev-code-reviewer`。仅用户选择时首次创建，不提前准备。发现问题先请用户选修，按原流程修复并重新全量回归。不把旧结论套到修改后的产物上。
 7. 核对最终文件、有效证据和授权，写 [简明总结](templates/summary.md)。有未满足的 AC、未执行必测项或未消除的新增失败不宣布成功。收回写权、关闭监测和登记，保留任务文档。需要人工介入时明确说明当前阻塞、已完成部分及下一步，不静默结束。

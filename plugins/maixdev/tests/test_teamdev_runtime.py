@@ -65,6 +65,19 @@ class Runtime(unittest.TestCase):
     def init(self):
         self.call('init', workspace=str(self.work))
 
+    def task_plan(self, dependencies=('-',)):
+        lines = ['# Tasks', '<!-- teamdev-progress: 0 -->']
+        for i, deps in enumerate(dependencies, 1):
+            unit = f'U{i:02}'
+            lines.extend([f'## {unit} Outcome', f'<!-- depends: {deps} -->'])
+            lines.extend(f'- [ ] {unit}-T{j} Item {j}' for j in (1, 2, 3))
+        lines.append('## 最终验收')
+        lines.extend(f'- [ ] F0{j} Final {j}' for j in (1, 2, 3, 4))
+        self.tasks = self.task / 'tasks.md'
+        raw = ('\r\n'.join(lines) + '\r\n').encode()
+        self.tasks.write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
     def stage(self, phase):
         self.call('phase', phase=phase, evidence='verified-doc', approval='approved-v1', unit='U1')
 
@@ -77,7 +90,7 @@ class Runtime(unittest.TestCase):
         self.init()
         if phase in {'test', 'baseline'}:
             # Reconstruct the persisted v1 record and indexes in an isolated root.
-            for key in ('scope', 'phase_revision', 'plan', 'units', 'exemptions', 'baseline_taken'):
+            for key in ('scope', 'phase_revision', 'plan', 'units', 'exemptions', 'baseline_taken', 'progress'):
                 self.s.pop(key, None)
             self.s['schema'] = 1
             rt.save(self.state, dict(self.s, checksum=rt.digest(self.s)))
@@ -626,9 +639,13 @@ class Runtime(unittest.TestCase):
     def sha(obj):
         return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
-    def setup_v2(self, browser=False):
+    def setup_v2(self, browser=False, dependencies=('-',), legacy=False):
         self.init()
         self.assertEqual(self.s['schema'], 2)
+        if legacy:
+            # Schema 2 owners created before the progress protocol have the same indexes.
+            self.s.pop('progress')
+            rt.save(self.state, dict(self.s, checksum=rt.digest(self.s)))
         for p in rt.indexes(rt.store(), self.s):
             self.assertEqual(json.loads(p.read_text())['schema'], 2)
         for name in ('design', 'review', 'approval', 'plan'):
@@ -639,7 +656,8 @@ class Runtime(unittest.TestCase):
             dict(id='check-' + c, kind='build', command=c, cases=[]) for c in ('a', 'b')]
         self.plan = dict(input_id='v1', files=[str(self.asset), str(self.work / 'missing')],
                          dirs=[str(self.work)], conditions='approval#scope', checks=checks)
-        self.call('phase', phase='baseline', evidence='plan', plan=self.plan)
+        extra = {} if legacy else dict(tasks_sha256=self.task_plan(dependencies))
+        self.call('phase', phase='baseline', evidence='plan', plan=self.plan, **extra)
         self.assertEqual(self.s['phase_revision'], self.s['revision'])
         self.assertEqual(self.s['scope'], 'project')
         self.monitor()
@@ -745,12 +763,12 @@ class Runtime(unittest.TestCase):
             p = self.folder / file
             raw = p.read_bytes()
             p.write_bytes(raw + b' ')
-            self.refuse('phase', phase='test', unit='U1', batch_refs=ref, evidence='changed')
+            self.refuse('phase', phase='test', unit='U01', batch_refs=ref, evidence='changed')
             p.write_bytes(raw)
-        self.call('phase', phase='test', unit='U1', batch_refs=ref, evidence='checked')
+        self.call('phase', phase='test', unit='U01', batch_refs=ref, evidence='checked')
 
     def test_replan_requires_original_baseline_and_verified_scope(self):
-        self.setup_v2()
+        self.setup_v2(legacy=True)
         self.register_v2()
         self.dispatch_v2()
         self.now += 5
@@ -901,15 +919,15 @@ class Runtime(unittest.TestCase):
         for stage in ('design', 'review', 'approval'):
             self.stage(stage)
         doc = str(self.work / 'notes')
-        exemption = dict(unit='U1', files=[doc], approval_ref='approved#docs', preservation_ref='unchanged')
-        fields = dict(phase='plan', evidence='plan', approval='confirmed', first_unit='U1', exemptions=[exemption])
+        exemption = dict(unit='U01', files=[doc], approval_ref='approved#docs', preservation_ref='unchanged')
+        fields = dict(phase='plan', evidence='plan', approval='confirmed', first_unit='U01', exemptions=[exemption])
         self.refuse('phase', **fields, existing_tests=[])
         asset = self.work / 'suite.nohint'
         asset.write_bytes(b'suite')
         self.call('phase', **fields, existing_tests=[str(asset)])
         base = dict(input_id='v1', files=[doc, str(asset)], dirs=[], conditions='browser tests',
                     checks=[dict(id='screen', command=None, kind='browser', cases=[])])
-        self.call('phase', phase='baseline', plan=base, evidence='plan')
+        self.call('phase', phase='baseline', plan=base, evidence='plan', tasks_sha256=self.task_plan())
         self.monitor()
         self.bind(rt.RUNNER, 'runner')
         self.commands = []
@@ -918,12 +936,16 @@ class Runtime(unittest.TestCase):
         self.call('finish', **self.ex, outcome='complete')
         refs = [dict(request_id='run', report_sha256=self.ex['report_sha256'], check_ids=['screen'], decision_ref='ok')]
         self.call('protect', files=[str(asset)])
-        self.call('phase', phase='test', unit='U1', evidence='baseline', batch_refs=refs)
+        self.call('phase', phase='test', unit='U01', evidence='baseline', batch_refs=refs)
         asset.write_bytes(b'changed')
         red = dict(phase='red', plan=dict(base, checks=[]), evidence='doc only')
         self.refuse('phase', **red)
         asset.write_bytes(b'suite')
         self.call('phase', **red)
+        self.refuse('task-complete', item='U01-T1', decision='pass', evidence='not run', batch_refs=[])
+        self.call('task-complete', item='U01-T1', decision='not-applicable', evidence='preserved',
+                  not_applicable='approved#docs')
+        self.assertIn('- [x] U01-T1', self.tasks.read_text())
         self.refuse('phase', phase='develop', evidence='skip', not_applicable='free text')
         self.call('phase', phase='develop', evidence='docs', not_applicable='approved#docs')
         self.bind(rt.DEV, 'dev')
@@ -1029,7 +1051,7 @@ class Runtime(unittest.TestCase):
         self.refuse('finish', **self.ex, outcome='complete')
         self.call('finish', **self.ex, outcome='blocked')
         ref = dict(request_id='run', report_sha256=self.ex['report_sha256'], check_ids=['check-a'], decision_ref='AC')
-        self.refuse('phase', phase='test', unit='U1', batch_refs=[ref], evidence='missing')
+        self.refuse('phase', phase='test', unit='U01', batch_refs=[ref], evidence='missing')
         self.register_v2('repair', supplements=[dict(request_id='run', check_ids=['check-b'], reason='resolved')])
         self.refuse('authorize-batch', **self.auth)
         self.auth.update(commands=[dict(self.commands[1], requires=[])], checks=['check-b'])
@@ -1037,7 +1059,7 @@ class Runtime(unittest.TestCase):
         self.write_batch(('exited',))
         self.call('finish', **self.ex, outcome='complete')
         refs = [ref, dict(ref, request_id='repair', check_ids=['check-b'])]
-        self.call('phase', phase='test', unit='U1', batch_refs=refs, evidence='all checked')
+        self.call('phase', phase='test', unit='U01', batch_refs=refs, evidence='all checked')
 
     def test_browser_reentry_and_final_scope(self):
         self.setup_v2(browser=True)
@@ -1057,16 +1079,32 @@ class Runtime(unittest.TestCase):
             refs = [dict(request_id=rid, report_sha256=self.ex['report_sha256'], check_ids=['screen'], decision_ref='ok')]
             if i == 0:
                 self.call('protect', files=[str(self.asset)])
-                self.call('phase', phase='test', unit='U1', evidence='review', batch_refs=refs)
+                self.call('phase', phase='test', unit='U01', evidence='review', batch_refs=refs)
             if i == 2:
+                self.call('task-complete', item='U01-T1', decision='pass', evidence='red', batch_refs=refs)
                 self.call('phase', phase='develop', evidence='red', batch_refs=refs)
                 self.bind(rt.DEV, 'dev')
                 self.refuse('request', role=rt.DEV, mode='work', request_id='modify', input_id='v1',
                             step='U1', files=[str(self.asset)])
+                self.call('task-complete', item='U01-T2', decision='no-change', evidence='checked',
+                          no_change_ref='decisions#no-change')
+            if i in (3, 4):
+                self.call('task-complete', item='U01-T3' if i == 3 else 'F01', decision='pass',
+                          batch_refs=refs, evidence='verified')
+        self.call('task-complete', item='F02', decision='pass', evidence='reconciled')
         self.assertIsNone(self.s['unit'])
         self.refuse('phase', phase='develop', evidence='who')
         self.refuse('phase', phase='develop', unit='U9', evidence='unknown')
         self.call('phase', phase='code-review', evidence='review', batch_refs=refs)
+        self.bind(rt.CODE, 'reviewer')
+        report = self.task / 'reviews/code-1.md'
+        review = self.request(rt.CODE, 'review', files=[report])
+        self.call('ack', **review)
+        report.parent.mkdir()
+        report.write_text('No findings')
+        self.call('finish', outcome='complete', **review)
+        self.call('task-complete', item='F03', decision='pass', evidence='review checked',
+                  request_id='review', user_ref='confirmed', resolution_ref='none selected')
         self.call('monitor-stop', monitor_generation=1, evidence='summary')
         (self.work / 'missing').write_text('drift')
         self.refuse('phase', phase='summary', evidence='wrong stamp', batch_refs=refs)

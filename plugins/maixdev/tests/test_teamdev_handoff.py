@@ -61,6 +61,12 @@ class HandoffFixture(unittest.TestCase):
         self.prepare()
         for phase in ('design', 'review', 'approval', 'plan'):
             self.apply('phase', phase=phase, evidence='fixture only', approval='fixture only')
+        if self.state['schema'] == 2:
+            tasks = self.task / 'tasks.md'
+            tasks.write_text('<!-- teamdev-progress: 0 -->\n## U01 Stock\n<!-- depends: - -->\n'
+                             '- [ ] U01-T1 Red\n- [ ] U01-T2 Implement\n- [ ] U01-T3 Verify\n'
+                             '## 最终验收\n- [ ] F01 Suite\n- [ ] F02 AC\n- [ ] F03 Review\n- [ ] F04 Handoff\n')
+            self.baseline['tasks_sha256'] = hashlib.sha256(tasks.read_bytes()).hexdigest()
         self.apply('phase', phase='baseline', evidence='fixture only', **self.baseline)
         self.apply('monitor-start')
         boot, now = runtime.clock()
@@ -97,7 +103,9 @@ class HandoffTests(HandoffFixture):
         original = runtime.initial
 
         def legacy(*args):
-            return dict(original(*args), schema=1)
+            state = dict(original(*args), schema=1)
+            state.pop('progress')
+            return state
 
         with patch.object(runtime, 'initial', legacy):
             self.apply('init', workspace=str(self.workspace))
@@ -311,16 +319,41 @@ class BatchHandoffTests(BatchFixture):
         self.apply('protect', files=[str(self.case)])
         self.apply('phase', phase='red', evidence='test first', plan=self.plan('red'))
         refs = self.execute('red')
+        self.apply('task-complete', item='U01-T1', decision='pass', evidence='stock mismatch', batch_refs=refs)
         self.apply('phase', phase='develop', evidence='expected stock mismatch', batch_refs=refs)
+        dev = dict(role=runtime.DEV, input_id='stock', generation=1, agent_id='developer', evidence='checked')
+        for mode, rid in [('ready', 'dev-ready'), ('work', 'dev-work')]:
+            self.apply('request', mode=mode, request_id=rid, role=runtime.DEV, step='stock', input_id='stock',
+                       files=[] if mode == 'ready' else [str(self.source)])
+            self.apply('dispatched', request_id=rid)
+            self.apply('launched', request_id=rid, task_id='host-' + rid)
+            if mode == 'ready':
+                runtime.observe(dict(hook_event_name='SubagentStart', session_id='session',
+                                     agent_id='developer', agent_type=runtime.DEV))
+                self.apply('bind', request_id=rid, **dev)
+            else:
+                self.apply('ack', request_id=rid, **dev)
         self.source.write_text('available = 1\n')
+        self.apply('finish', request_id='dev-work', task_id='host-dev-work', outcome='complete',
+                   terminal='completed', side_effects='stock only', **dev)
+        self.apply('task-complete', item='U01-T2', decision='pass', evidence='stock updated', request_id='dev-work')
         self.apply('phase', phase='verify', evidence='implementation', plan=self.plan('verify'))
         refs = self.execute('verify')
+        self.apply('task-complete', item='U01-T3', decision='pass', evidence='verified', batch_refs=refs)
         self.apply('phase', phase='final', evidence='verified', plan=self.plan('final'), batch_refs=refs)
         self.assertIsNone(self.state['unit'])
         refs = self.execute('final')
+        self.apply('task-complete', item='F01', decision='pass', evidence='full suite', batch_refs=refs)
+        self.apply('task-complete', item='F02', decision='pass', evidence='stock reconciled')
         self.apply('monitor-stop', monitor_generation=self.watch.generation, evidence='done')
+        self.apply('task-complete', item='F03', decision='pass', evidence='no review', user_ref='fixture decision')
         self.apply('phase', phase='summary', evidence='full suite', batch_refs=refs)
-        self.assertEqual(set(self.state['history']), {'prepare', 'baseline-1', 'red-1', 'verify-1', 'final-1'})
+        self.assertEqual(set(self.state['history']), {'prepare', 'baseline-1', 'red-1', 'verify-1', 'final-1',
+                                                      'dev-ready', 'dev-work'})
+        summary = self.task / 'summary.md'
+        summary.write_text('Stock verified.\n')
+        self.apply('task-complete', item='F04', decision='pass', evidence='handoff checked',
+                   summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest())
         self.apply('close')
 
     def test_monitor_handoff_between_members_does_not_revoke_execution(self):
