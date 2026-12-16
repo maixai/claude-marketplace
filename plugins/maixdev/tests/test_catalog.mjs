@@ -18,11 +18,11 @@ const team = [
   ['teamdev-architecture-reviewer-feasibility', 'opus'],
   ['teamdev-architecture-reviewer-impact', 'opus'],
   ['teamdev-architecture-reviewer-requirements', 'opus'],
-  ['teamdev-code-reviewer', 'opus'],
+  ['teamdev-code-reviewer', 'fable'],
   ['teamdev-developer', 'sonnet'],
-  ['teamdev-task-planner', 'opus'],
+  ['teamdev-task-planner', 'fable'],
   ['teamdev-test-developer', 'opus'],
-  ['teamdev-test-runner', 'sonnet'],
+  ['teamdev-test-runner', 'haiku'],
 ]
 
 test('real maixdev entry includes both skills, thirteen agents, one hook group and two MCP servers', async () => {
