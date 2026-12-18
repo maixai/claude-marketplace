@@ -115,6 +115,48 @@ test('teamdev is explicit, with isolated role names, precise hook matching and r
   }
 })
 
+test('teamdev requires both a verified report and a summary, without bypassing tool denials', async () => {
+  const protocol = await readFile(join(PLUGIN, 'skills/teamdev/references/report-delivery.md'), 'utf8')
+  assert.match(protocol, /Do NOT Write report\/summary\/findings\/analysis \.md files\..*the parent agent reads your text output, not files you create\./)
+  assert.match(protocol, /两条通道的分工/)
+  assert.match(protocol, /Write.*完整报告.*精确绝对路径.*Read 回读.*存在且非空/)
+  assert.match(protocol, /Subagent hand-back.*只给摘要.*结论.*计数或证据.*产出物路径.*缺口/)
+  assert.match(protocol, /不是二选一/)
+  assert.match(protocol, /前提在 teamdev 不成立.*Main.*盘上文件.*以本协议为准/)
+  assert.match(protocol, /原样引用拒绝文本.*工具名与错误消息.*blocked.*不得用 Bash 或其他工具绕过/)
+})
+
+test('each teamdev role states its authorized report paths and delivery rules immediately after the title', async () => {
+  const paths = {
+    'teamdev-architect': ['architecture.md', 'research/response-<版>.md'],
+    'teamdev-architecture-reviewer-feasibility': ['reviews/<版>/feasibility.md'],
+    'teamdev-architecture-reviewer-impact': ['reviews/<版>/impact.md'],
+    'teamdev-architecture-reviewer-requirements': ['reviews/<版>/requirements.md'],
+    'teamdev-code-reviewer': ['reviews/code-<轮次>.md'],
+    'teamdev-developer': ['issues/<编号>/question.md'],
+    'teamdev-task-planner': ['tasks.md'],
+    'teamdev-test-developer': ['issues/<编号>/decision-<版>.md'],
+    'teamdev-test-runner': ['verification/<请求编号>/<阶段>.md'],
+  }
+  const protocol = await readFile(join(PLUGIN, 'skills/teamdev/references/report-delivery.md'), 'utf8')
+  for (const [name] of team) {
+    const text = await readFile(join(PLUGIN, `agents/${name}.md`), 'utf8')
+    const section = text.match(/^# .+\r?\n\r?\n## 产出物写路径（强制）\r?\n\r?\n([^\r\n]+)/m)?.[1]
+    assert.ok(section, name)
+    const row = protocol.split('\n').find((line) => line.includes(`\`${name}\``))
+    for (const path of paths[name]) {
+      assert.ok(section.includes(`\`${path}\``), `${name}: ${path}`)
+      assert.ok(row?.includes(`\`${path}\``), `report-delivery.md: ${name}: ${path}`)
+    }
+    assert.match(section, /必须用 Write 落盘.*Main 指定的精确绝对路径.*Read 回读.*存在且非空/, name)
+    assert.match(section, /hand-back 只回摘要/, name)
+    assert.match(section, /内置.*不要写 report\/summary\/findings\/analysis \.md.*前提在 teamdev 不成立.*Main 会读文件/, name)
+    assert.match(section, /以\[[^\]]+\]\(\.\.\/skills\/teamdev\/references\/report-delivery\.md\)为准/, name)
+    assert.match(section, /Write 被工具层拒绝.*原样引用拒绝文本.*返回 `blocked`.*不得用 Bash 绕过/, name)
+    if (name === 'teamdev-test-runner') assert.match(section, /预检拒绝.*阻塞报告/)
+  }
+})
+
 test('local Markdown links point to real plugin resources', async () => {
   async function walk(directory) {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
