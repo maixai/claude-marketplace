@@ -208,6 +208,286 @@ class Progress(unittest.TestCase):
         self.phase('final', batch_refs=refs)
         self.assertEqual(self.s['history'], history)
 
+    def command_phase(self, phase='red'):
+        r = self.r
+        r.setup_v2(browser=True)
+        refs = self.batch()
+        self.call('protect', files=[str(r.asset)])
+        self.phase('test', unit='U01', batch_refs=refs)
+        if phase != 'red':
+            self.phase('red')
+            refs = self.batch()
+            if phase == 'final':
+                refs = self.direct(refs)
+            else:
+                self.complete('U01-T1', batch_refs=refs)
+                self.complete('U01-T2', decision='no-change', counterexample_ref='proof')
+        r.plan['checks'] = [dict(id='check-' + c, kind='build', command=c, cases=[]) for c in ('a', 'b')]
+        self.phase(phase, batch_refs=refs, counterexample_ref='proof')
+
+    def run_cli(self, rid, action):
+        r = self.r
+        r.register_v2(rid)
+        r.dispatch_v2(write_report=False)
+        result = subprocess.run([sys.executable, '-I', '-B', str(fixture.SCRIPT.with_name('runner.py')), action,
+                                 str(r.task), rid, str(r.msg['generation']), r.msg['batch_sha256']],
+                                capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        r.now = time.monotonic()
+        r.report.write_bytes(b'decision\r\n')
+        return [dict(request_id=rid, check_ids=r.auth['checks'], report_sha256=r.ex['report_sha256'],
+                     decision_ref='decisions#' + rid)]
+
+    def test_real_reject_rework_reauthorize_and_accept_only_new_collection(self):
+        r = self.r
+        r.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        r.now = time.monotonic()
+        self.command_phase()
+        for c in r.commands:
+            c['argv'] = [sys.executable, '-I', '-B', '-c', "open('marker','a').write('x')"]
+        old = self.run_cli('rejected', 'reject-batch')
+        self.assertFalse((r.work / 'marker').exists())
+        self.refuse('finish', outcome='complete', **r.ex)
+        self.call('finish', outcome='blocked', **r.ex)
+        self.assertFalse(self.s['recoveries'] or self.s['retries'] or self.s['history']['rejected']['exit']['usable'])
+        self.refuse('task-complete', item='U01-T1', decision='pass', evidence='not run', batch_refs=old)
+        self.phase('test', unit='U01', reopen_ref='repair')
+        self.assert_checked()
+        r.asset.write_bytes(b'corrected')
+        self.phase('red')
+        refs = self.run_cli('rerun', 'run-batch')
+        self.assertEqual((r.work / 'marker').read_text(), 'xx')
+        self.call('finish', outcome='complete', **r.ex)
+        self.refuse('task-complete', item='U01-T1', decision='pass', evidence='stale', batch_refs=old)
+        self.complete('U01-T1', batch_refs=refs)
+        self.phase('develop', batch_refs=refs)
+        self.assert_checked('U01-T1')
+
+    def manual_recovery(self, phase='red'):
+        r = self.r
+        self.command_phase(phase)
+        r.register_v2('source')
+        r.dispatch_v2()
+        self.refuse('finish', outcome='blocked', **r.ex)
+        self.call('freeze', request_id='source', evidence='unknown launch')
+        self.refuse('exit', **r.ex)
+        r.session = 'replacement'
+        self.call('resume', **r.takeover())
+        r.monitor()
+        return dict(recovery_request_id='source', reopen_ref='repair')
+
+    def test_audited_prelaunch_interruption_can_reopen_and_return_to_tests(self):
+        r = self.r
+        self.command_phase()
+        r.register_v2('source')
+        self.call('authorize-batch', **r.auth)
+        self.call('dispatched', request_id='source')
+        q = self.s['pending']['source']
+        self.assertNotIn('task_id', q)
+        self.assertFalse(q['acked'])
+        self.assertFalse(r.folder.exists())
+        r.ex = dict(r.msg, batch_sha256=q['batch_sha256'], terminal='host audit', side_effects='checked',
+                    report_sha256=None, command_exit='drained', no_writers='verified')
+        r.session = 'replacement'
+        fields = r.takeover()
+        self.refuse('resume', **r.takeover(outcome='blocked'))
+        self.refuse('resume', **dict(fields, user_confirmation=''))
+        self.call('resume', **fields)
+        args = dict(recovery_request_id='source', reopen_ref='repair')
+        original = r.state.read_bytes()
+        for changes in (dict(acked=True), dict(ack_time=r.now), dict(task_id=''), dict(outcome='restore'),
+                        dict(ordinal=1), dict(progress=[dict(ordinal=1)])):
+            state = json.loads(original)
+            state.pop('checksum')
+            state['history']['source'].update(changes)
+            rt.save(r.state, dict(state, checksum=rt.digest(state)))
+            self.refuse('phase', phase='test', unit='U01', evidence='inconsistent', **args)
+        r.state.write_bytes(original)
+        r.folder.mkdir(mode=0o700)
+        r.report.write_bytes(b'unexpected')
+        state = json.loads(original)
+        state.pop('checksum')
+        audit = state['history']['source']['exit']
+        audit['inventory'][r.report.name] = audit['report_sha256'] = sha(r.report.read_bytes())
+        rt.save(r.state, dict(state, checksum=rt.digest(state)))
+        self.refuse('phase', phase='test', unit='U01', evidence='unexplained report', **args)
+        r.report.unlink()
+        r.state.write_bytes(original)
+        self.phase('red', **args)
+        self.assertEqual(self.s['recoveries'][rt.RUNNER]['request_id'], 'source')
+        self.phase('test', unit='U01', **args)
+        self.assertFalse(self.s['recoveries'])
+        self.assertEqual(self.s['retries'][rt.RUNNER]['U1']['rebuilds'], 1)
+        self.assert_checked()
+
+    def test_legacy_red_recovery_with_ready_and_withdrawn_work_reopens_unchecked_t1(self):
+        r = self.r
+        args = self.manual_recovery()
+        original_report = r.report
+        r.bind(rt.RUNNER, 'fresh')
+        r.register_v2('withdrawn')
+        self.call('authorize-batch', **r.auth)
+        self.call('withdraw', request_id='withdrawn', evidence='not sent')
+        self.s['recoveries'][rt.RUNNER] = dict(mode='work', step='U1')
+        self.s['revision'] = 234
+        rt.save(r.state, dict(self.s, checksum=rt.digest(self.s)))
+        before, history, retries = r.tasks.read_bytes(), self.s['history'], self.s['retries']
+        for bad in (dict(unit='U02'), dict(reopen_ref=''), dict(recovery_request_id='withdrawn'),
+                    dict(recovery_request_id='startup-fresh'), dict(recovery_request_id='missing')):
+            self.refuse('phase', phase='test', evidence='bad', **dict(dict(args, unit='U01'), **bad))
+        self.refuse('phase', phase='test', unit='U01', evidence='implicit', reopen_ref='repair')
+        self.refuse('phase', phase='develop', evidence='forward', **args)
+        self.refuse('task-complete', item='U01-T1', decision='pass', evidence='blocked', batch_refs=[])
+        original_report.write_bytes(b'changed')
+        self.refuse('phase', phase='test', unit='U01', evidence='changed', **args)
+        original_report.write_bytes(b'decision\r\n')
+        stray = original_report.with_name('a.json')
+        stray.write_bytes(b'{}')
+        self.refuse('phase', phase='test', unit='U01', evidence='late receipt', **args)
+        stray.unlink()
+        self.phase('test', unit='U01', **args)
+        self.assertFalse(self.s['recoveries'])
+        self.assertEqual((self.s['history'], self.s['retries']), (history, retries))
+        self.assertEqual(self.s['events'][-1]['recovery_request_id'], 'source')
+        self.assertEqual(r.tasks.read_bytes(), before)
+        self.assert_checked()
+        self.phase('red')
+        r.register_v2('corrected')
+        r.dispatch_v2()
+        r.now += 5
+        r.write_batch()
+        self.call('finish', outcome='complete', **r.ex)
+        refs = [dict(request_id='corrected', report_sha256=r.ex['report_sha256'],
+                     check_ids=r.auth['checks'], decision_ref='confirmed')]
+        self.complete('U01-T1', batch_refs=refs)
+        self.phase('develop', batch_refs=refs)
+        self.assert_checked('U01-T1')
+
+    def test_reopen_preserves_origin_step_and_budget_across_ready_failure_and_session(self):
+        r = self.r
+        args = self.manual_recovery()
+        ready = r.request(rt.RUNNER, 'failed', 'ready')
+        self.refuse('phase', phase='test', unit='U01', evidence='pending', **args)
+        self.call('freeze', **ready)
+        self.call('exit', **ready)
+        self.call('rebuild', **ready, not_cancelled=True)
+        self.assertEqual(self.s['retries'][rt.RUNNER]['U1']['rebuilds'], 2)
+        counts = self.s['retries']
+        for n in (1, 2):
+            r.plan['conditions'] = 'revised ' + str(n)
+            self.phase('red', **args)
+            self.assertEqual(self.s['recoveries'][rt.RUNNER]['request_id'], 'source')
+            self.assertEqual(self.s['events'][-1]['recovery_request_id'], 'source')
+            self.assertEqual(counts, self.s['retries'])
+            self.refuse('request', role=rt.RUNNER, mode='ready', step='different', request_id='escape', input_id='v1')
+            if n == 1:
+                self.resume()
+                r.monitor()
+        r.bind(rt.RUNNER, 'fresh')
+        self.refuse('request', role=rt.RUNNER, mode='work', step='different', request_id='escape', input_id='v1',
+                    files=[str(r.task / 'verification/escape/red.md')])
+        self.phase('test', unit='U01', **args)
+        self.assertFalse(self.s['recoveries'])
+        self.assertEqual(counts, self.s['retries'])
+
+    def test_same_phase_recovery_ends_only_after_current_work_concludes(self):
+        r = self.r
+        args = self.manual_recovery()
+        self.phase('red', **args)
+        r.bind(rt.RUNNER, 'new-runner')
+        r.register_v2('replacement')
+        r.dispatch_v2()
+        r.now += 2
+        r.write_batch()
+        self.assertIn(rt.RUNNER, self.s['recoveries'])
+        self.call('finish', outcome='complete', **r.ex)
+        self.assertFalse(self.s['recoveries'])
+        self.assertEqual(self.s['retries'][rt.RUNNER]['U1']['rebuilds'], 1)
+        self.refuse('phase', phase='test', unit='U01', evidence='stale', **args)
+        refs = [dict(request_id='replacement', report_sha256=r.ex['report_sha256'],
+                     check_ids=r.auth['checks'], decision_ref='confirmed')]
+        self.complete('U01-T1', batch_refs=refs)
+        self.assert_checked('U01-T1')
+
+    def test_consecutive_failures_require_latest_origin_and_do_not_reset_rebuild_limit(self):
+        r = self.r
+        self.command_phase()
+        for i, action in enumerate(('restore', 'rebuild', 'rebuild', 'rebuild')):
+            rid = 'failure-' + str(9 - i)
+            r.register_v2(rid)
+            r.dispatch_v2()
+            r.now += 2
+            r.write_batch(('not_run', 'not_run'), 'stopped', 'revoked')
+            self.call('freeze', request_id=rid, evidence='timeout')
+            self.call('exit', **r.ex)
+            if i == 3:
+                self.refuse(action, request_id=rid, not_cancelled=True, evidence='limit')
+                break
+            self.call(action, request_id=rid, not_cancelled=True, evidence='verified')
+            self.assertEqual(self.s['recoveries'][rt.RUNNER]['request_id'], rid)
+            if i:
+                self.refuse('phase', phase='test', unit='U01', reopen_ref='old', evidence='obsolete',
+                            recovery_request_id='failure-9')
+                self.phase('red', reopen_ref='repair', recovery_request_id=rid)
+                r.bind(rt.RUNNER, 'fresh-' + str(i))
+        self.assertEqual(self.s['retries'][rt.RUNNER]['U1'], dict(restores=1, rebuilds=2))
+
+    def test_legacy_history_cannot_skip_ambiguous_or_incomplete_manual_evidence(self):
+        args = self.manual_recovery()
+        request = dict(args, phase='test', unit='U01', evidence='repair')
+        self.s['recoveries'][rt.RUNNER] = dict(mode='work', step='U1')
+        original = json.dumps(self.s)
+        for key in ('identity_audit', 'process_audit', 'process_state', 'user_confirmation', 'no_writers',
+                    'side_effects', 'boot_id', 'inventory', 'report_sha256', 'command_digests'):
+            state = json.loads(original)
+            state['history']['source']['exit'][key] = ''
+            rt.save(self.r.state, dict(state, checksum=rt.digest(state)))
+            self.refuse('phase', **request)
+        for offset in (0, 1):
+            state = json.loads(original)
+            src = state['history']['source']
+            state['history']['later'] = dict(src, finished_revision=src['finished_revision'] + offset,
+                                            outcome='blocked')
+            rt.save(self.r.state, dict(state, checksum=rt.digest(state)))
+            self.refuse('phase', **request)
+
+    def test_recovery_rejects_damaged_history_and_route_conflicts(self):
+        args = self.manual_recovery('verify')
+        original = self.r.state.read_bytes()
+        request = dict(args, phase='test', unit='U01', evidence='repair')
+        self.refuse('phase', **dict(request, unit='U02'))
+        self.refuse('phase', **dict(request, phase='develop', unit='U02'))
+        self.refuse('phase', **dict(request, phase='final', plan=self.r.plan))
+        for field, value in (('step', 'other'), ('generation', 9), ('unit', 'U02'), ('phase_revision', 1),
+                             ('plan_sha256', 'x'), ('input_stamp', 'x'), ('outcome', 'complete'),
+                             ('dispatched', None), ('batch_sha256', 'x'), ('exit', {}), ('mode', 'ready')):
+            state = json.loads(original)
+            state.pop('checksum')
+            state['history']['source'][field] = value
+            rt.save(self.r.state, dict(state, checksum=rt.digest(state)))
+            self.refuse('phase', **request)
+        for change in (dict(route_checks=[rt.ARCH]), dict(recoveries={**self.s['recoveries'], rt.DEV: {}})):
+            state = dict(self.s, **change)
+            rt.save(self.r.state, dict(state, checksum=rt.digest(state)))
+            self.refuse('phase', **request)
+        self.r.state.write_bytes(original)
+        self.assert_checked('U01-T1', 'U01-T2')
+        self.phase('develop', **args)
+        self.assert_checked('U01-T1')
+        self.assertFalse(self.s['recoveries'])
+
+    def test_final_recovery_requires_known_unit_and_invalidation(self):
+        args = self.manual_recovery('final')
+        self.refuse('phase', phase='test', unit='U02', evidence='unknown', **args)
+        self.phase('test', unit='U01', **args)
+        self.assert_checked()
+
+    def test_cancelled_recovery_cannot_reopen(self):
+        args = self.manual_recovery()
+        self.call('cancel', evidence='stop')
+        self.refuse('phase', phase='test', unit='U01', evidence='cancelled', **args)
+        self.call('close')
+
     def test_full_nonzero_runner_collection_does_not_approve_failed_verification(self):
         r = self.r
         r.setup_v2()

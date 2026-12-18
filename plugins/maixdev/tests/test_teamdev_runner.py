@@ -361,6 +361,57 @@ class BatchTest(TaskFixture):
         self.state["revision"] += 1
         self.save()
 
+    def test_reject_batch_publishes_only_a_terminal_receipt_once(self):
+        before = self.state_file.read_bytes()
+        proc = subprocess.Popen(self.cli("reject-batch"), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertNotIn(WRITE.encode(), stdout + stderr)
+        batch = self.batch()
+        self.assertEqual(batch["executor"]["pid"], proc.pid)
+        self.assertEqual(batch["batch_sha256"], self.batch_hash)
+        self.assertEqual(batch["status"], "stopped")
+        self.assertFalse(batch["cancel_requested"])
+        self.assertEqual(batch["reason"], "preflight_rejected")
+        self.assertLessEqual(batch["started_at"], batch["finished_at"])
+        self.assertLessEqual(batch["finished_at"], batch["batch_hard_deadline"])
+        self.assertEqual(batch["members"], [dict(id=c, status="not_run", receipt_sha256=None,
+                                                 reason="preflight_rejected") for c in ("c1", "c2")])
+        for action in ("run-batch", "reject-batch"):
+            self.assertEqual(self.invoke(action).returncode, 2)
+        self.assertEqual(self.batch(), batch)
+        self.assertEqual(list(self.folder.iterdir()), [self.intent])
+        self.assertFalse(self.marker.exists() or self.later.exists())
+        self.assertEqual(self.state_file.read_bytes(), before)
+
+    def test_reject_batch_requires_authority_and_pristine_evidence(self):
+        self.source.write_bytes(b"changed")
+        self.assertEqual(self.invoke("reject-batch").returncode, 2)
+        self.source.write_bytes(b"version 1")
+        self.folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.receipt.symlink_to(self.marker)
+        self.assertEqual(self.invoke("reject-batch").returncode, 2)
+        self.receipt.unlink()
+        self.pending["acked"] = False
+        self.save()
+        self.assertEqual(self.invoke("reject-batch").returncode, 2)
+        self.pending["acked"] = True
+        self.revoke()
+        self.assertEqual(self.invoke("reject-batch").returncode, 2)
+        self.assertFalse(self.intent.exists() or self.marker.exists())
+
+    def test_reject_and_run_batch_race_has_exactly_one_publisher(self):
+        procs = [subprocess.Popen(self.cli(action), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                 for action in ("run-batch", "reject-batch")]
+        for proc in procs:
+            self.addCleanup(proc.communicate, timeout=8)
+        run, reject = [proc.wait(timeout=8) for proc in procs]
+        self.assertCountEqual([run, reject], [0, 2])
+        self.assertEqual(self.batch()["executor"]["pid"], procs[int(run != 0)].pid)
+        self.assertEqual(self.batch()["status"], "finished" if not run else "stopped")
+        for path in (self.marker, self.later, self.receipt, self.folder / "c2.results.jsonl"):
+            self.assertEqual(path.exists(), not run)
+
     def test_documented_capture_examples_register_and_collect(self):
         guide = RUNNER.parents[2] / "skills/teamdev/references/runner.md"
         examples = [json.loads(part.split("```", 1)[0]) for part in guide.read_text().split("```json\n")[1:]]
@@ -491,6 +542,8 @@ class BatchTest(TaskFixture):
         self.register()
         proc = self.launch()
         self.wait_for(proc, self.marker.exists)
+        self.assertEqual(self.invoke("reject-batch").returncode, 2)
+        self.assertEqual(self.batch()["status"], "running")
         self.assertEqual(self.invoke().returncode, 2)
         self.assertEqual(self.invoke("cancel-batch").returncode, 2)
         folder = os.open(self.folder, os.O_DIRECTORY)

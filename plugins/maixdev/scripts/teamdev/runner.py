@@ -626,18 +626,23 @@ class Batch(Receipt):
                 return "revoked"
         return None
 
-    def start(self):
+    def start(self, reject=False):
         self.files = self.state["plan"]["files"]
         self.input_stamps = inputs(self.files, True)
 
         def publish():
-            require(not os.listdir(self.fd), "existing evidence")
+            # A refusal competes for the same initial claim, never for an update.
+            q = self.state["pending"][self.args.request]
+            require(not os.listdir(self.fd) and not q.get("progress")
+                    and not {"ordinal", "terminal_sha256", "report_started", "exit"}.intersection(q),
+                    "existing evidence")
             started = time.monotonic()
-            members = [dict(id=c["id"], status="pending", receipt_sha256=None, reason=None)
+            reason = "preflight_rejected" if reject else None
+            members = [dict(id=c["id"], status="not_run" if reject else "pending", receipt_sha256=None, reason=reason)
                        for c in self.spec["commands"]]
-            self.save(status="running", executor=identity(os.getpid()), started_at=started,
+            self.save(status="stopped" if reject else "running", executor=identity(os.getpid()), started_at=started,
                       batch_hard_deadline=started + self.spec["batch_budget"], cancel_requested=False,
-                      members=members, finished_at=None, reason=None)
+                      members=members, finished_at=started if reject else None, reason=reason)
 
         require(self.guard(math.inf, publish) is None, "batch not authorized")
         self.deadline = self.record["batch_hard_deadline"]
@@ -993,11 +998,11 @@ def page(batch, cid, offset, count):
 def batch_cli(args):
     require("." not in args.request and re.fullmatch(r"[0-9a-f]{64}", args.command), "invalid batch identity")
     state, spec, stamp = registration(args)
-    run_batch = args.action == "run-batch"
-    if run_batch:
+    claim = args.action in ("run-batch", "reject-batch")
+    if claim:
         results = load_results()
         checks = validate_commands(spec, state, results)
-    with directory(args.task + "/verification/" + args.request, run_batch) as fd:
+    with directory(args.task + "/verification/" + args.request, claim) as fd:
         require(stat.S_IMODE(os.fstat(fd).st_mode) == 0o700, "unsafe evidence directory")
         batch = Batch(args, fd, state, spec, stamp)
         if args.action == "results":
@@ -1005,6 +1010,11 @@ def batch_cli(args):
             return page(batch, cid, int(offset), int(count))
         if args.action == "cancel-batch":
             return cancel_batch(batch)
+        if args.action == "reject-batch":
+            batch.start(reject=True)
+            print(json.dumps(dict(reason=batch.record["reason"], batch_sha256=args.command,
+                                  receipt_sha256=digest(batch.record), path=f"verification/{args.request}/.batch.json")))
+            return 0
         require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "cannot supervise descendants")
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -1014,7 +1024,7 @@ def batch_cli(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "cancel", "run-batch", "cancel-batch", "results"))
+    parser.add_argument("action", choices=("run", "cancel", "run-batch", "reject-batch", "cancel-batch", "results"))
     parser.add_argument("task")
     parser.add_argument("request")
     parser.add_argument("generation", type=int)

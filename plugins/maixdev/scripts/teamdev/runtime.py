@@ -513,8 +513,13 @@ def reuse_baseline(s, a):
     s['plan_handed_off'] = True
 
 
-def unresolved(s):
-    check(not s['pending'] and not s['route_checks'] and not s['recoveries'], 'unresolved requests or routes')
+def unresolved(s, rework=False):
+    check(not s['pending'], 'unresolved requests')
+    check(not s['route_checks'], 'unresolved route checks')
+    if rework:
+        check(s['schema'] == 2 and set(s['recoveries']) == {RUNNER}, 'expected a single runner recovery')
+    else:
+        check(not s['recoveries'], 'unresolved role recovery')
 
 
 def frozen_assets(s):
@@ -787,9 +792,88 @@ def phase_v2(s, a, old, new):
             s['scope'] = None
 
 
+def recovery_source(s, a):
+    old, new = s['phase'], a['phase']
+    rid = segment(a['recovery_request_id'])
+    recovery = s['recoveries'][RUNNER]
+    check(old in VERIFICATION and s['approval'] and text(a['reopen_ref'])
+          and recovery['mode'] == 'work' and recovery.get('request_id', rid) == rid,
+          'expected the original runner work recovery')
+    target = a.get('unit', s['unit'])
+    check((new == old and target == s['unit'])
+          or (old == 'red' and new == 'test' and target == s['unit'])
+          or (old == 'verify' and new in {'test', 'develop'} and target == s['unit'])
+          or (old == 'final' and new in {'test', 'develop'} and target in s['units']),
+          'runner recovery permits only same-entry reopening or upstream rework')
+
+    # Legacy markers have no request ID. Never select by request name, or skip
+    # a later dispatched failure just because its outcome or evidence is bad.
+    work = {k: q for k, q in s['history'].items() if q['role'] == RUNNER and q['mode'] == 'work'
+            and q['dispatched'] is not None}
+    check(rid in work and all(type(q['finished_revision']) is int and 0 < q['finished_revision'] <= s['revision']
+                              for q in work.values()), 'missing runner recovery history')
+    q = work[rid]
+    check(all(k == rid or prior['finished_revision'] < q['finished_revision'] for k, prior in work.items())
+          and q['step'] == recovery['step'] and q['outcome'] in {'restore', 'rebuild', 'manual-resume'}
+          and 'batch_sha256' in q and text(q['evidence']), 'obsolete or ambiguous runner recovery')
+    counts = s['retries'][RUNNER][q['step']]
+    check(type(counts['restores']) is int and 0 <= counts['restores'] <= 1
+          and type(counts['rebuilds']) is int and 0 <= counts['rebuilds'] <= 2
+          and counts['restores' if q['outcome'] == 'restore' else 'rebuilds'], 'missing recovery budget')
+
+    # Reopened plans may differ. Trace the original evidence through each
+    # explicit same-phase transition rather than rebinding it to the new plan.
+    origin = q['phase_revision']
+    entries = [e for e in s['events'] if e.get('phase_revision', 0) >= origin]
+    check(entries and entries[0]['phase_revision'] == origin < q['finished_revision']
+          and recovery.get('phase_revision', origin) == s['phase_revision'] == entries[-1]['phase_revision']
+          and digest(entries[-1]['plan']) == digest(s['plan'])
+          and all(e['phase'] == old and e['scope'] == s['scope'] and e['unit'] == s['unit']
+                  and e['approval'] == s['approval'] for e in entries), 'recovery entry changed')
+    for previous, entry in zip(entries, entries[1:]):
+        check(entry['recovery_request_id'] == rid and text(entry['reopen_ref'])
+              and previous['phase_revision'] == entry['previous_phase_revision'] < entry['phase_revision']
+              and q['finished_revision'] < entry['phase_revision'], 'broken recovery chain')
+    original = context(dict(s, plan=entries[0]['plan'], phase_revision=origin))
+    spec = batch_binding(s, rid, q, original)
+    current_plan(s)
+    check_recovery_exit(s, q, spec)
+    return rid
+
+
+def check_recovery_exit(s, q, spec):
+    prior = q['exit']
+    report = Path(q['report'])
+    files, records = inventory(report.parent, spec)
+    check(prior['batch_sha256'] == q['batch_sha256'] and files == prior['inventory']
+          and files[report.name] == prior['report_sha256'] and prior['usable'] == []
+          and all(text(prior[k]) for k in ('terminal', 'command_exit', 'no_writers', 'side_effects')),
+          'runner recovery exit or evidence changed')
+    if q['outcome'] == 'manual-resume':
+        audit_batch(q, prior, files, records, s['boot_id'], prior['user_confirmation'])
+        if 'task_id' not in q:
+            check(all(value is None for value in files.values()), 'execution traces without host registration')
+        elif '.batch.json' not in records:
+            # A sealed manual inventory permits rework, never a claim of non-execution.
+            check(not q['progress'] and not any(v for k, v in files.items() if k != report.name),
+                  'unresolved execution traces without a batch receipt')
+    else:
+        check(q.get('frozen') and '.batch.json' in records, 'missing verified frozen exit')
+        if spec['boot_id'] == s['boot_id']:
+            batch_result(q, files, records, clock()[1])
+        else:
+            # The sealed exit still binds these bytes; neither the old monotonic
+            # clock nor its PID namespace can be rechecked after a reboot.
+            validate_record(records['.batch.json'], receipt_keys(q), BATCH_KEYS, False)
+
+
 def phase(s, a):
     old, new = s['phase'], a['phase']
-    unresolved(s)
+    rework = 'recovery_request_id' in a
+    unresolved(s, rework)
+    if rework:
+        rid = recovery_source(s, a)
+        previous = s['phase_revision']
     check(new in NEXT[old] or new in {'requirements', 'design'}
           or ('progress' in s and old == new == 'develop')
           or (s['schema'] == 2 and new == old and old in VERIFICATION)
@@ -815,6 +899,12 @@ def phase(s, a):
     if new in {'develop', 'verify', 'final'}:
         check(s['frozen_tests'] and stamp(s, s['protected']) == s['frozen_tests'], 'frozen tests changed')
     event = dict(phase=new, evidence=evidence, approval=s['approval'], unit=s['unit'])
+    if rework:
+        event.update(recovery_request_id=rid, previous_phase_revision=previous)
+        if new == old:
+            s['recoveries'][RUNNER].update(request_id=rid, phase_revision=s['phase_revision'])
+        else:
+            del s['recoveries'][RUNNER]
     if s['schema'] == 2:
         event.update({k: a[k] for k in ('reopen_ref', 'counterexample_ref', 'not_applicable', 'batch_refs',
                                         'exemptions') if k in a})
@@ -1179,6 +1269,14 @@ def batch_result(q, files, records, now):
                   and batch['finished_at'] <= hard, 'invalid normal traversal')
         else:
             text(batch['reason'])
+    if batch['reason'] == 'preflight_rejected' or any(m['reason'] == 'preflight_rejected' for m in batch['members']):
+        # The ordinary tail checks below also require absent receipts and results.
+        check(batch['reason'] == 'preflight_rejected' and status == 'stopped'
+              and not batch['cancel_requested'] and batch['finished_at'] <= hard
+              and not {'ordinal', 'command_id', 'member_hard_deadline', 'batch_hard_deadline'}.intersection(q)
+              and not any('ordinal' in item for item in q['progress'])
+              and all(m['status'] == 'not_run' and m['reason'] == batch['reason'] for m in batch['members']),
+              'conflicting preflight rejection')
     success, collected = set(), set()
     tail = False
     last = batch['started_at']
@@ -1233,6 +1331,36 @@ def batch_result(q, files, records, now):
     return collected, status == 'finished' and len(collected) == len(spec['commands'])
 
 
+def batch_binding(s, rid, q, entry):
+    """Bind the original authorization, not the replacement session's identity."""
+    frozen = bool(q.get('frozen'))
+    spec = q['stopped_batch' if frozen else 'batch']
+    report = str(Path(s['task_dir']) / 'verification' / rid / (entry['phase'] + '.md'))
+    expected = dict(entry, version=2, task_id=s['task_id'], task_dir=s['task_dir'], request_id=rid,
+                    session_id=text(q['session_id']), agent_id=text(q['agent_id']), generation=q['generation'],
+                    checks=q['checks'], report=report)
+    if 'task_id' not in q:
+        # A dispatch interrupted before host registration is only eligible for
+        # rework after the sealed manual exit and empty inventory are rechecked.
+        traces = {'ack_time', 'ack_evidence', 'ordinal', 'command_id', 'member_hard_deadline',
+                  'batch_hard_deadline', 'terminal_sha256', 'report_started', 'report_renewed'}
+        check(q.get('outcome') == 'manual-resume' and q['acked'] is False and not traces.intersection(q)
+              and q['progress'] == [], 'unverified interruption before host registration')
+    else:
+        text(q['task_id'])
+    check(not {'interaction', 'batch' if frozen else 'stopped_batch'}.intersection(q)
+          and q['role'] == RUNNER and q['mode'] == 'work' and positive(q['dispatched'])
+          and (q['acked'] is False or q['acked'] is True and q['dispatched'] <= positive(q['ack_time']))
+          and q['report'] == report and list(q['files']) == [report] and spec['commands'] and text(spec['boot_id'])
+          and type(q['generation']) is int and 0 < q['generation'] <= s['generations'][RUNNER]
+          and type(spec['session_generation']) is int and 0 < spec['session_generation'] <= s['session_generation']
+          and ('progress' not in s or q['entry_revision'] == entry['phase_revision'])
+          and digest({k: q[k] for k in entry}) == digest(entry)
+          and digest({k: spec[k] for k in expected}) == digest(expected)
+          and digest(spec) == q['batch_sha256'], 'invalid original batch binding')
+    return spec
+
+
 def runner_proof(s, q, a, manual_boot, confirmation):
     match(q, a)
     check(not {'command_id', 'command', 'command_sha256', 'receipt_sha256', 'stopped_command'}.intersection(a),
@@ -1244,16 +1372,32 @@ def runner_proof(s, q, a, manual_boot, confirmation):
     complete = q['acked'] and bool(proof['report_sha256']) and report.stat().st_size > 0
     checks = plan_checks(s)
     collected = set()
+    reuse = bool(manual_boot and 'outcome' in a)
     if spec:
         check(digest(spec) == q['batch_sha256'] == a['batch_sha256'], 'invalid batch identity')
         proof.update(batch_sha256=q['batch_sha256'], command_exit=text(a['command_exit']),
                      no_writers=text(a['no_writers']))
-        files, records = inventory(report.parent, spec, bool(manual_boot))
+        files, records = inventory(report.parent, spec, bool(manual_boot and not reuse))
         if manual_boot:
             proof.update(audit_batch(q, a, files, records, manual_boot, confirmation))
-            return proof
+            if not reuse:
+                return proof
         collected, full = batch_result(q, files, records, clock()[1])
         proof['inventory'] = files
+        rejected = records['.batch.json']['reason'] == 'preflight_rejected'
+        if rejected:
+            check(a.get('interaction_ref') is None, 'unexpected interaction evidence for a rejected batch')
+        if reuse or (rejected and not q.get('frozen')):
+            batch_binding(s, a['request_id'], q, context(s))
+            raw = artifact(report, True)[1]
+            check(raw and raw.decode('utf-8').strip(), 'missing or empty batch report')
+            if reuse:
+                check(a['outcome'] == ('blocked' if rejected else 'complete'), 'incompatible resume outcome')
+                if rejected:
+                    current_plan(s)
+            if rejected:
+                check(a['outcome'] in {'blocked', 'need-info'}, 'rejection cannot complete a batch')
+                return proof
         complete = complete and full
     if any(checks[k]['kind'] == 'browser' for k in q['checks']):
         if a.get('interaction_ref') is not None:
@@ -1261,7 +1405,7 @@ def runner_proof(s, q, a, manual_boot, confirmation):
             collected.add(None)
         else:
             complete = False
-    if not q.get('frozen') and not manual_boot:
+    if not q.get('frozen') and (not manual_boot or reuse):
         if a['outcome'] == 'complete':
             check(complete, 'incomplete execution, evidence or report')
             current_plan(s)
@@ -1306,7 +1450,9 @@ def archive(s, rid, outcome, evidence):
     recovery = s['recoveries'].get(q['role'])
     if recovery and (outcome in {'complete', 'blocked', 'need-info'} or
                      (outcome == 'bound' and recovery['mode'] == 'ready')):
-        del s['recoveries'][q['role']]
+        if s['schema'] != 2 or q['role'] != RUNNER or (
+                q['mode'] == recovery['mode'] and q['step'] == recovery['step']):
+            del s['recoveries'][q['role']]
     if q['mode'] == 'consult-readonly' and q['dispatched'] is not None:
         s['route_checks'] = [ARCH]
     elif q['mode'] == 'check-route' and outcome == 'complete':
@@ -1319,8 +1465,10 @@ def retire(s, role):
     s['generations'][role] += 1
 
 
-def retry(s, q, rebuild):
-    if q['mode'] in {'work', 'ready', 'check-route'}:
+def retry(s, rid, q, rebuild):
+    if s['schema'] == 2 and q['role'] == RUNNER and q['mode'] == 'work':
+        s['recoveries'][RUNNER] = dict(step=q['step'], mode='work', request_id=rid, phase_revision=q['phase_revision'])
+    elif q['mode'] in {'work', 'ready', 'check-route'}:
         s['recoveries'].setdefault(q['role'], dict(step=q['step'], mode=q['mode']))
     counts = s['retries'].setdefault(q['role'], {}).setdefault(q['step'], dict(restores=0, rebuilds=0))
     if rebuild:
@@ -1438,7 +1586,7 @@ def update_request(root, s, a, now):
         check(q['mode'] != 'consult-readonly', 'reconcile both consultation endpoints first')
         if action == 'rebuild' and q['agent_id']:
             check(s['retries'].get(role, {}).get(q['step'], {}).get('restores'), 'try the original identity first')
-        retry(s, q, action == 'rebuild')
+        retry(s, rid, q, action == 'rebuild')
         archive(s, rid, action, text(a['evidence']))
         if action == 'rebuild':
             retire(s, role)
@@ -1541,16 +1689,29 @@ def reconcile(root, s, a, session, boot, now):
                   previous_monitor=s['monitor'], owner_exit=text(a['owner_exit']), evidence=text(a['evidence']))
     if closing:
         record.update(auditor=session, user_confirmation=text(a['user_confirmation']))
+    reuse = {rid for rid, ex in a.get('exits', {}).items() if 'outcome' in ex}
+    if reuse:
+        check(s['schema'] == 2, 'explicit resume outcomes require a v2 batch')
+        current(s, boot, now)
+        check(not closing and reuse <= s['pending'].keys(), 'expected pending batches for resume')
     for rid, q in list(s['pending'].items()):
+        outcome = 'cancelled' if closing else 'manual-resume'
+        if rid in reuse:
+            outcome = a['exits'][rid]['outcome']
+            check(outcome in {'blocked', 'complete'} and q['role'] == RUNNER and q['mode'] == 'work'
+                  and q['dispatched'] is not None and q['acked'] is True and 'batch' in q and not q.get('frozen')
+                  and q['generation'] == s['generations'][RUNNER] and q['agent_id'] == s['roles'][RUNNER]
+                  and q['session_id'] == s['session_id'] and q['batch']['session_generation'] == s['session_generation']
+                  and q['batch']['boot_id'] == boot, 'cannot reuse this request on resume')
         if q['dispatched'] is not None:
             ex = a['exits'][rid]
             check(ex['request_id'] == rid and (closing or ex['not_cancelled'] is True), 'missing manual exit evidence')
             q['exit'] = proof(s, q, ex, boot, a.get('user_confirmation'))
             if q.get('peer_id'):
                 q['peer_exit'] = text(ex['peer_exit'])
-            if not closing:
-                retry(s, q, True)
-        archive(s, rid, 'cancelled' if closing else 'manual-resume', record['evidence'])
+            if outcome == 'manual-resume':
+                retry(s, rid, q, True)
+        archive(s, rid, outcome, record['evidence'])
     s['events'].append(record)
     if closing:
         # Release only the old owner's indexes. Never bind or grant the auditing session.

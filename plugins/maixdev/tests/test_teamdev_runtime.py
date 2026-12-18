@@ -526,6 +526,7 @@ class Runtime(unittest.TestCase):
         self.session = 's2'
         self.refuse('resume', **dict(fields, user_confirmation=False))
         self.refuse('resume', **dict(fields, exits={'run1': dict(ex, process_state='unknown')}))
+        self.refuse('resume', **dict(fields, exits={'run1': dict(ex, outcome='complete')}))
         self.call('resume', **fields)
         self.assertFalse(p.exists())
         self.assertEqual(self.s['history']['run1']['exit']['receipt_condition'], 'missing')
@@ -676,11 +677,12 @@ class Runtime(unittest.TestCase):
         self.refuse('request', **dict(arg, files=[str(self.report), str(self.folder / 'other.md')]))
         self.call('request', **arg)
         self.refuse('add-files', request_id=rid, files=[str(self.folder / 'extra.md')])
-        self.msg.update(agent_id='runner', generation=1, evidence='current')
+        self.msg.update(agent_id=self.s['roles'][rt.RUNNER], generation=self.s['generations'][rt.RUNNER],
+                        evidence='current')
         self.auth = dict(request_id=rid, commands=self.commands, checks=['check-a', 'check-b'],
                          batch_budget=160, host_timeout=225, stop_method='cancel-batch', effects_ref='scope')
 
-    def dispatch_v2(self, interaction=False):
+    def dispatch_v2(self, interaction=False, write_report=True):
         rid = self.msg['request_id']
         if not interaction:
             self.call('authorize-batch', **self.auth)
@@ -691,10 +693,11 @@ class Runtime(unittest.TestCase):
             self.refuse('ack', **dict(self.msg, batch_sha256='bad'))
             self.refuse('authorize-batch', **self.auth)
         self.call('ack', **self.msg)
-        self.assertIsNone(rt.edit(self.event(self.report, rt.RUNNER, 'runner')))
-        self.deny(self.folder / 'other.md', rt.RUNNER, 'runner')
-        self.folder.mkdir(parents=True, mode=0o700)
-        self.report.write_bytes(b'decision\r\n')
+        self.assertIsNone(rt.edit(self.event(self.report, rt.RUNNER, self.msg['agent_id'])))
+        self.deny(self.folder / 'other.md', rt.RUNNER, self.msg['agent_id'])
+        if write_report:
+            self.folder.mkdir(parents=True, mode=0o700)
+            self.report.write_bytes(b'decision\r\n')
         self.ex = dict(self.msg, task_id='host', terminal='done', side_effects='none',
                        report_sha256=hashlib.sha256(b'decision\r\n').hexdigest())
         if interaction:
@@ -703,7 +706,7 @@ class Runtime(unittest.TestCase):
             self.ex.update(command_exit='all', no_writers='checked')
 
     def write_batch(self, statuses=('exited', 'exited'), status='finished', reason=None):
-        common = dict(version=2, task=str(self.task), request_id=self.msg['request_id'], generation=1,
+        common = dict(version=2, task=str(self.task), request_id=self.msg['request_id'], generation=self.msg['generation'],
                       boot_id=self.boot, batch_sha256=self.msg['batch_sha256'], executor=self.executor,
                       cancel_requested=False)
         started = self.s['pending'][self.msg['request_id']]['ack_time']
@@ -732,6 +735,198 @@ class Runtime(unittest.TestCase):
         batch = dict(common, started_at=started, batch_hard_deadline=started + 160, status=status,
                      members=members, finished_at=None if status == 'running' else self.now, reason=reason)
         (self.folder / '.batch.json').write_text(json.dumps(batch))
+
+    def takeover(self, **extra):
+        paths = self.folder.iterdir() if self.folder.exists() else ()
+        files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+        for name in ['.batch.json', self.report.name, 'a.json', 'b.json', 'a.results.jsonl', 'b.results.jsonl']:
+            files.setdefault(name, None)
+        ex = dict(self.ex, boot_id=self.s['boot_id'], identity_audit='verified', process_audit='drained',
+                  process_state='absent', inventory=files, not_cancelled=True,
+                  command_digests={c['id']: self.sha(c) for c in self.commands}, **extra)
+        return dict(previous_session_id=self.s['session_id'], workspace=str(self.work), owner_exit='ended',
+                    evidence='reviewed', exits={ex['request_id']: ex}, user_confirmation='confirmed')
+
+    def prepare_batch(self, mixed=False):
+        self.setup_v2()
+        if mixed:
+            self.plan['checks'].append(dict(id='screen', kind='browser', cases=[], command=None))
+            self.call('phase', phase='baseline', evidence='mixed', plan=self.plan, reopen_ref='UI')
+        self.register_v2()
+        if mixed:
+            self.auth['checks'].append('screen')
+        self.dispatch_v2()
+        self.now += 5
+
+    def test_preflight_rejection_requires_whole_batch_and_nonempty_report(self):
+        self.prepare_batch(mixed=True)
+        self.write_batch(('exited', 'not_run'), 'stopped', 'preflight_rejected')
+        self.refuse('finish', outcome='blocked', **self.ex)
+        for path in ('a.json', 'a.results.jsonl'):
+            (self.folder / path).unlink()
+        self.write_batch(('not_run', 'not_run'), 'stopped', 'preflight_rejected')
+        intent = self.folder / '.batch.json'
+        batch = json.loads(intent.read_bytes())
+        self.now += 200
+        for changes in (dict(cancel_requested=True), dict(finished_at=self.now), dict(finished_at=999),
+                        dict(executor=dict(self.executor, pid=0)), dict(status='finished'),
+                        dict(members=[batch['members'][0], dict(batch['members'][1], reason='other')])):
+            intent.write_text(json.dumps(dict(batch, **changes)))
+            self.refuse('finish', outcome='blocked', **self.ex)
+        intent.write_text(json.dumps(batch))
+        for file in ('b.json', 'b.results.jsonl', 'unknown'):
+            (self.folder / file).write_text('{}')
+            self.refuse('finish', outcome='blocked', **self.ex)
+            (self.folder / file).unlink()
+        self.report.write_bytes(b'')
+        self.refuse('finish', outcome='blocked', **dict(self.ex, report_sha256=hashlib.sha256(b'').hexdigest()))
+        self.report.unlink()
+        self.refuse('finish', outcome='need-info', **dict(self.ex, report_sha256=None))
+        self.report.write_bytes(b'decision\r\n')
+        self.refuse('finish', outcome='complete', **self.ex, interaction_ref='not proof')
+        self.refuse('finish', outcome='need-info', **self.ex, interaction_ref='not proof')
+        self.call('finish', outcome='need-info', **self.ex)
+        self.assertEqual(self.s['history']['run']['exit']['usable'], [])
+
+    def test_rejection_after_checkpoint_or_missing_receipt_does_not_prove_nonexecution(self):
+        self.prepare_batch()
+        self.refuse('finish', outcome='blocked', **self.ex)
+        self.write_batch(('claimed', 'pending'), 'running')
+        self.call('checkpoint', **dict(self.msg, ordinal=1, seconds=20, command_id='a', evidence='running'))
+        (self.folder / 'a.json').unlink()
+        self.write_batch(('not_run', 'not_run'), 'stopped', 'preflight_rejected')
+        self.refuse('finish', outcome='blocked', **self.ex)
+
+    def test_resume_rejection_is_explicit_blocked_without_rebuild(self):
+        self.prepare_batch()
+        self.write_batch(('not_run', 'not_run'), 'stopped', 'preflight_rejected')
+        self.session = 'new'
+        self.refuse('resume', **self.takeover(outcome='complete'))
+        self.refuse('resume', **self.takeover(outcome='blocked', interaction_ref='not proof'))
+        self.call('resume', **self.takeover(outcome='blocked'))
+        q = self.s['history']['run']
+        self.assertEqual(q['outcome'], 'blocked')
+        self.assertEqual(q['exit']['usable'], [])
+        self.assertEqual(q['exit']['user_confirmation'], 'confirmed')
+        self.assertFalse(self.s['retries'] or self.s['recoveries'] or self.s['roles'])
+        self.monitor()
+        self.bind(rt.RUNNER, 'replacement')
+        self.register_v2('duplicate')
+        self.refuse('authorize-batch', **self.auth)
+        self.call('withdraw', request_id='duplicate', evidence='supplement required')
+        self.register_v2('fixed', supplements=[dict(request_id='run', check_ids=self.auth['checks'], reason='fixed')])
+        self.call('authorize-batch', **self.auth)
+
+    def test_resume_collection_strict_audit_and_no_implicit_acceptance(self):
+        self.prepare_batch(mixed=True)
+        self.write_batch()
+        self.session = 'new'
+        fields = self.takeover(outcome='complete', interaction_ref='checked')
+        for key in ('interaction_ref', 'inventory', 'command_digests', 'identity_audit', 'process_audit',
+                    'side_effects', 'no_writers', 'not_cancelled'):
+            ex = fields['exits']['run'].copy()
+            del ex[key]
+            self.refuse('resume', **dict(fields, exits={'run': ex}))
+        self.refuse('resume', **dict(fields, user_confirmation=''))
+        self.refuse('resume', **self.takeover(outcome='blocked'))
+        self.refuse('resume', **self.takeover(outcome='need-info'))
+        self.boot = 'rebooted'
+        self.refuse('resume', **fields)
+        self.boot = 'boot-a'
+        self.now -= 10
+        self.refuse('resume', **fields)
+        self.now += 10
+        (self.folder / 'stray').write_text('conflict')
+        self.refuse('resume', **self.takeover(outcome='complete', interaction_ref='checked'))
+        (self.folder / 'stray').unlink()
+        self.asset.write_bytes(b'changed')
+        self.refuse('resume', **fields)
+        self.asset.write_bytes(b'original')
+        for name in ('a.results.jsonl', 'a.json', '.batch.json', self.report.name):
+            path = self.folder / name
+            raw = path.read_bytes()
+            path.unlink()
+            self.refuse('resume', **self.takeover(outcome='complete', interaction_ref='checked'))
+            path.write_bytes(raw)
+        self.call('resume', **fields)
+        q = self.s['history']['run']
+        self.assertEqual(q['outcome'], 'complete')
+        self.assertEqual(q['exit']['usable'], self.auth['checks'])
+        self.assertFalse(self.s['retries'] or self.s['recoveries'] or self.s['progress']['completed'])
+        self.assertEqual(self.s['phase'], 'baseline')
+        ref = dict(request_id='run', report_sha256=self.ex['report_sha256'], check_ids=self.auth['checks'],
+                   decision_ref='reviewed nonzero')
+        (self.folder / 'a.json').unlink()
+        self.refuse('phase', phase='test', unit='U01', evidence='damaged', batch_refs=[ref])
+
+    def test_reuse_refuses_clock_rollback_even_when_receipts_predate_now(self):
+        self.prepare_batch()
+        self.write_batch()
+        self.now += 10
+        self.call('progress', **dict(self.msg, evidence='verified terminal batch'))
+        self.now -= 1
+        self.refuse('resume', session_id='new', **self.takeover(outcome='complete'))
+        self.now += 1
+        self.call('resume', session_id='new', **self.takeover(outcome='complete'))
+        self.assertEqual(self.s['history']['run']['outcome'], 'complete')
+
+    def test_missing_or_empty_report_prevents_reuse_and_cancelled_task_only_archives(self):
+        self.prepare_batch()
+        self.write_batch(('not_run', 'not_run'), 'stopped', 'preflight_rejected')
+        for raw in (b'   ', b'', None):
+            if raw is None:
+                self.report.unlink()
+            else:
+                self.report.write_bytes(raw)
+            self.ex['report_sha256'] = None if raw is None else hashlib.sha256(raw).hexdigest()
+            self.refuse('resume', session_id='new', **self.takeover(outcome='blocked'))
+        self.call('cancel', evidence='user cancelled')
+        self.refuse('archive-cancelled', **self.takeover(outcome='blocked'))
+        self.call('archive-cancelled', **self.takeover())
+        self.assertEqual(self.s['history']['run']['outcome'], 'cancelled')
+        self.assertFalse(self.s['retries'])
+
+    def test_interaction_only_cannot_use_command_resume_or_rework(self):
+        self.setup_v2(browser=True)
+        self.register_v2(interaction=['screen'])
+        self.dispatch_v2(interaction=True)
+        fields = dict(previous_session_id='s1', workspace=str(self.work), owner_exit='verified', evidence='reviewed',
+                      user_confirmation='confirmed', exits={'run': dict(self.ex, not_cancelled=True, outcome='complete')})
+        self.session = 'new'
+        self.refuse('resume', **fields)
+        del fields['exits']['run']['outcome']
+        self.call('resume', **fields)
+        self.refuse('phase', phase='baseline', evidence='recheck', plan=self.plan, reopen_ref='verify',
+                    recovery_request_id='run')
+
+    def test_frozen_rejection_can_exit_without_report_but_cannot_be_reused(self):
+        self.prepare_batch()
+        self.write_batch(('not_run', 'not_run'), 'stopped', 'preflight_rejected')
+        self.call('freeze', request_id='run', evidence='revoked')
+        self.refuse('resume', session_id='new', **self.takeover(outcome='blocked'))
+        self.report.unlink()
+        self.call('exit', **dict(self.ex, report_sha256=None))
+        self.call('restore', request_id='run', not_cancelled=True, evidence='verified exit')
+        self.assertEqual(self.s['recoveries'][rt.RUNNER]['request_id'], 'run')
+        self.boot, self.session = 'rebooted', 'new'
+        self.call('resume', previous_session_id='s1', workspace=str(self.work), owner_exit='ended',
+                  evidence='verified', exits={})
+        self.call('phase', phase='baseline', plan=self.plan, reopen_ref='new entry',
+                  recovery_request_id='run', evidence='unchanged inputs')
+        self.assertEqual(self.s['recoveries'][rt.RUNNER]['phase_revision'], self.s['phase_revision'])
+        self.assertEqual(self.s['retries'][rt.RUNNER]['U1'], dict(restores=1, rebuilds=0))
+
+    def test_manual_resume_without_disposition_keeps_incomplete_work_pending_recovery(self):
+        self.prepare_batch()
+        self.write_batch()
+        self.report.write_bytes(b'partial report')
+        self.ex['report_sha256'] = hashlib.sha256(self.report.read_bytes()).hexdigest()
+        self.session = 'new'
+        self.call('resume', **self.takeover())
+        self.assertEqual(self.s['history']['run']['outcome'], 'manual-resume')
+        self.assertEqual(self.s['history']['run']['exit']['usable'], [])
+        self.assertEqual(self.s['retries'][rt.RUNNER]['U1']['rebuilds'], 1)
+        self.assertEqual(self.s['recoveries'][rt.RUNNER]['request_id'], 'run')
 
     def test_atomic_batch_contract_and_raw_bytes(self):
         self.setup_v2()
