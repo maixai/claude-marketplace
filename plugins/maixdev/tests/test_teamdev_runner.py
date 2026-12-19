@@ -20,6 +20,22 @@ PYTHON = [sys.executable, "-I", "-B"]
 ROLE = "maixdev:teamdev-test-runner"
 WRITE = "from pathlib import Path; Path('marker').write_text('started')"
 WAIT = WRITE + "; import time; time.sleep(3)"
+DETACHED = (
+    "import os,time; from pathlib import Path; "
+    "Path('detached.pid').write_text(str(os.getpid())); "
+    "Path('marker').write_text('started'); time.sleep(60)"
+)
+
+
+def cleanup_pid_file(path):
+    try:
+        pid = int(path.read_text())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def digest(obj):
@@ -277,6 +293,44 @@ class RunnerTest(TaskFixture):
         self.assertEqual(self.invoke().returncode, 1)
         self.assertEqual(self.record()["exit_code"], 23)
         self.assertTrue(self.record()["group_empty"])
+
+    def test_detached_descendant_timeout_is_reaped(self):
+        self.addCleanup(cleanup_pid_file, self.work / "detached.pid")
+        self.command["argv"][-1] = (
+            "import subprocess,sys,time; "
+            f"subprocess.Popen([sys.executable,'-I','-B','-c',{DETACHED!r}], start_new_session=True); "
+            "time.sleep(60)")
+        self.command["timeout"] = 2
+        self.save()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(self.record()["status"], "timed_out")
+        self.assertTrue(self.record()["group_empty"])
+        pid = int((self.work / "detached.pid").read_text())
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertEqual(self.marker.read_text(), "started")
+
+    def test_detached_adopted_descendant_is_reaped(self):
+        self.addCleanup(cleanup_pid_file, self.work / "detached.pid")
+        grandchild = (
+            "import os,time; from pathlib import Path; "
+            "Path('detached.pid').write_text(str(os.getpid())); "
+            "Path('marker').write_text('started'); time.sleep(60)")
+        child = (
+            "import subprocess,sys; "
+            f"subprocess.Popen([sys.executable,'-I','-B','-c',{grandchild!r}], start_new_session=True)")
+        self.command["argv"][-1] = (
+            "import subprocess,sys,time; from pathlib import Path; "
+            f"subprocess.Popen([sys.executable,'-I','-B','-c',{child!r}]); "
+            "deadline=time.time()+3\n"
+            "while not Path('marker').exists() and time.time()<deadline: time.sleep(.01)")
+        self.save()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(self.record()["status"], "residual")
+        self.assertTrue(self.record()["group_empty"])
+        pid = int((self.work / "detached.pid").read_text())
+        self.assertFalse(Path(f"/proc/{pid}").exists())
 
 
 def build(cid, source, cwd, *requires):
@@ -844,6 +898,24 @@ r.Output.publish = replace
                 self.assertEqual(self.record()["capture_status"], "incomplete")
                 self.assertFalse(self.later.exists())
                 self.folder.rename(self.folder.with_name(str(i)))
+
+    def test_detached_descendant_is_reaped_in_batch(self):
+        self.addCleanup(cleanup_pid_file, self.work / "detached.pid")
+        self.first["argv"][-1] = (
+            "import subprocess,sys,time; "
+            f"subprocess.Popen([sys.executable,'-I','-B','-c',{DETACHED!r}], start_new_session=True); "
+            "time.sleep(60)")
+        self.first["timeout"] = 2
+        self.register()
+        outcome = self.invoke()
+        self.assertEqual(outcome.returncode, 2, outcome)
+        self.assertNotIn("runner blocked", outcome.stderr)
+        record = self.record()
+        self.assertEqual(record["status"], "timed_out")
+        self.assertTrue(record["group_empty"])
+        self.assertEqual(self.batch()["status"], "stopped")
+        pid = int((self.work / "detached.pid").read_text())
+        self.assertFalse(Path(f"/proc/{pid}").exists())
 
     def test_capture_failure_does_not_block_reaping_or_leak_bytes(self):
         for n, limit in enumerate(("event_bytes", "output_bytes")):

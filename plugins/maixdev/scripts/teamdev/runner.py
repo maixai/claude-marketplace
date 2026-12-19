@@ -153,12 +153,22 @@ def authorized(args):
     return command
 
 
+def proc_fields(pid):
+    # The comm field may itself contain spaces, newlines and right parentheses.
+    return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+
+
 def identity(pid):
     require(type(pid) is int and pid > 0, "invalid process identity")
-    # The comm field may itself contain spaces, newlines and right parentheses.
-    fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+    fields = proc_fields(pid)
     return dict(pid=pid, ppid=int(fields[1]), pgid=int(fields[2]), sid=int(fields[3]),
                 start_ticks=int(fields[19]))
+
+
+def scan_identity(pid):
+    fields = proc_fields(pid)
+    return dict(pid=pid, ppid=int(fields[1]), pgid=int(fields[2]), sid=int(fields[3]),
+                start_ticks=int(fields[19]), state=fields[0])
 
 
 class Receipt:
@@ -257,7 +267,96 @@ def adopted(pid):
     return [int(child) for child in children if int(child) != pid]
 
 
-def stop(receipt, pid):
+def process_table():
+    table = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return table
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            info = scan_identity(int(entry))
+        except (OSError, ValueError):
+            continue
+        table[info["pid"]] = info
+    return table
+
+
+def descendants(roots, table):
+    children = {}
+    for info in table.values():
+        children.setdefault(info["ppid"], []).append(info)
+    found = {}
+    stack = list(dict.fromkeys(roots))
+    while stack:
+        pid = stack.pop()
+        if pid in found:
+            continue
+        info = table.get(pid)
+        if info is not None:
+            found[pid] = info
+        for child in children.get(pid, ()):
+            if child["pid"] not in found:
+                stack.append(child["pid"])
+    return found
+
+
+def signal_verified(info):
+    pid = int(info["pid"])
+    try:
+        current = identity(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    if current["start_ticks"] != info["start_ticks"]:
+        return
+    fd = None
+    try:
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            try:
+                fd = os.pidfd_open(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            current = identity(pid)
+            if current["start_ticks"] != info["start_ticks"]:
+                return
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def terminate(pid, until=None):
+    # Reap the whole descendant tree, including children that created a new
+    # process group or session. The executor is a subreaper, so orphaned
+    # descendants remain visible as direct children until reaped.
+    if until is None:
+        until = time.monotonic() + STOP_LIMIT
+    while True:
+        table = process_table()
+        roots = [pid, *adopted(pid)]
+        members = descendants(roots, table)
+        live = [info for info in members.values() if info["state"] not in (b"Z", b"X", b"x")]
+        leader_live = not finished(pid)
+        if not live and not leader_live:
+            return
+        for info in live:
+            signal_verified(info)
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if time.monotonic() >= until:
+            raise ValueError("descendant cleanup timed out")
+        time.sleep(0.01)
+
+
+def stop(receipt, pid, until=None):
     # Only the original supervisor may signal its still-pinned, private session.
     with receipt.lock():
         receipt.refresh()
@@ -267,13 +366,7 @@ def stop(receipt, pid):
                 and record["executor"] == identity(os.getpid()) and record["child"] == child
                 and child["ppid"] == os.getpid() and child["pgid"] == child["sid"] == pid,
                 "unconfirmed group ownership")
-        exited = finished(pid)
-        others = adopted(pid)
-        for other in others:
-            member = identity(other)
-            require(member["pgid"] == member["sid"] == pid, "detached descendant")
-        if not exited or others:
-            os.killpg(pid, signal.SIGKILL)
+        terminate(pid, until)
 
 
 def reap(proc, until=None):
@@ -822,7 +915,7 @@ def watch(batch, receipt, proc, streams, output, cmd, cwd):
 def stop_member(batch, receipt, proc, streams, released):
     stop_by = batch.stop_window(receipt.record["deadline"])
     if released and proc.returncode is None:
-        stop(receipt, proc.pid)
+        stop(receipt, proc.pid, stop_by - (60 - STOP_LIMIT))
     reap(proc, stop_by - (60 - STOP_LIMIT))
     # A failed parser cannot be reused; discard the bounded tail after shutdown.
     while streams and time.monotonic() < batch.stop_by - 1:
