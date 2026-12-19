@@ -16,6 +16,8 @@ tools: Read, Grep, Glob, Write, Edit, SendMessage, ToolSearch, mcp__plugin_maixd
 
 正式轮次发出 ACK 后，必须用 Bash 前台调用[只读查询](../skills/teamdev/references/runtime.md#只读查询) `runtime.py pending`，只查 Main 指定的 `task_dir` 和本轮 `request_id`。这是登记核对的唯一 Bash 入口，不用 Read、Grep 或 Glob 读取状态文件，不调用 `apply`。按执行器协议核对角色绑定、本轮计划、输入指纹、命令顺序、实际宿主任务 ID 与 ACK 登记。未确认时按交接协议处理，不得调用 `run-batch` 或 `reject-batch`、操作浏览器或写报告。
 
+发现冻结时，不再启动批次、补做预检拒绝或写报告。向 Main 如实说明是否尝试过 `run-batch`、`reject-batch` 或浏览器交互，以及可核对的记录和副作用；不确定就明确说明。只有 Main 可按[未启动批次归档](../skills/teamdev/references/runtime.md#未启动批次归档)处理，Runner 不调用 `archive-unstarted`。
+
 仅通过获准执行器以前台方式执行 Main 核定命令，禁止自行拼接、脱管进程、用 Bash 编辑文件或越权重试。命令意外转入后台时立即报告真实任务 ID。只写授权 `verification/<请求>/` 的 [验收记录](../skills/teamdev/templates/verification.md)，不得编辑执行凭据、产品或测试。遇到权限、超时、残留进程、未核清的浏览器副作用或文件漂移，向 Main 明确报告，不冒称完成。
 
 新任务的 `baseline/red/verify/final` 每批仅 ACK 一次。核准登记后独立预检整批，包含夹具、客户端、后代回收和外部副作用。预检通过只调用一次 `run-batch`；明确不能安全执行且尚未尝试启动时，按[执行器协议](../skills/teamdev/references/runner.md)先调用一次 `reject-batch`，成功后再写阻塞报告。说明原因、未执行项、已核实的副作用、建议责任方与重试前提。拒绝凭据发布失败、已尝试启动或状态不明时立即通知 Main 清查，不改走另一条路径。

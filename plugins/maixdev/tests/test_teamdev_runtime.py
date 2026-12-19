@@ -1000,6 +1000,168 @@ class Runtime(unittest.TestCase):
         self.refuse('phase', phase='baseline', evidence='recheck', plan=self.plan, reopen_ref='verify',
                     recovery_request_id='run')
 
+    def unstarted_audit(self):
+        return dict(self.msg, task_id='host', evidence='host log: neither run nor rejection nor interaction',
+                    terminal='host ended', process_audit='checked process tree', no_writers='workspace idle',
+                    side_effects='reviewed diff and services', process_state='absent', not_cancelled=True,
+                    report_sha256=self.ex['report_sha256'] if self.report.exists() else None)
+
+    def test_archive_unstarted_seals_report_without_exit_or_verification(self):
+        self.prepare_batch(mixed=True)
+        self.call('freeze', request_id='run', evidence='revoked')
+        pending, audit = self.s['pending']['run'], self.unstarted_audit()
+        self.refuse('archive-unstarted', **dict(audit, report_sha256=None))
+        self.call('archive-unstarted', **audit)
+        inventory = {k: None for k in ('.batch.json', 'a.json', 'b.json', 'a.results.jsonl', 'b.results.jsonl')}
+        inventory[self.report.name] = audit['report_sha256']
+        self.assertEqual(self.s['history']['run'], dict(pending, unstarted=dict(audit, inventory=inventory),
+                         outcome='abandoned-unstarted', evidence=audit['evidence'], finished_revision=self.s['revision']))
+        self.assertFalse(self.s['pending'] or self.s['retries'] or self.s['recoveries'] or rt.sources(self.s))
+        self.assertEqual(list(self.folder.iterdir()), [self.report])
+        self.assertEqual(self.report.read_bytes(), b'decision\r\n')
+        self.refuse('archive-unstarted', **audit)
+        refs = [dict(request_id='run', report_sha256=audit['report_sha256'], check_ids=self.auth['checks'],
+                     decision_ref='not executed')]
+        self.refuse('phase', phase='test', unit='U01', evidence='no proof', batch_refs=refs)
+        self.register_v2('fresh')
+        self.call('authorize-batch', **dict(self.auth, checks=refs[0]['check_ids']))
+
+    def test_archive_unstarted_requires_current_identity_and_complete_audit(self):
+        self.setup_v2(legacy=True)
+        self.register_v2()
+        self.dispatch_v2(write_report=False)
+        audit = self.unstarted_audit()
+        self.refuse('archive-unstarted', **audit)
+        self.call('freeze', request_id='run', evidence='revoked')
+        for key in audit:
+            with self.subTest(missing=key):
+                self.refuse('archive-unstarted', **{k: v for k, v in audit.items() if k != key})
+                self.refuse('archive-unstarted', **dict(audit, **{key: ' '}))
+        for change in (dict(outcome='blocked'), dict(command_exit='none'), dict(interaction_ref='browser'),
+                       dict(not_cancelled=1), dict(process_state='unknown'), dict(session_id='new'),
+                       dict(expected_revision=1), dict(task_id='other'), dict(role=rt.DEV), dict(generation=True),
+                       dict(agent_id='other'), dict(input_id='other'), dict(batch_sha256='bad')):
+            self.refuse('archive-unstarted', **dict(audit, **change))
+        self.boot = 'new'
+        self.refuse('archive-unstarted', **audit)
+        self.boot = self.s['boot_id']
+        self.folder.mkdir(parents=True, mode=0o700)
+        self.call('archive-unstarted', **audit)
+        self.assertFalse(list(self.folder.iterdir()))
+        self.assertIsNone(self.s['history']['run']['unstarted']['inventory'][self.report.name])
+
+    def test_archive_unstarted_refuses_damaged_bindings_and_execution_traces(self):
+        self.prepare_batch()
+        self.call('freeze', request_id='run', evidence='revoked')
+        audit, original = self.unstarted_audit(), self.state.read_bytes()
+        for changes in (dict(acked=False), dict(ack_evidence=''), dict(dispatched=None), dict(frozen=''),
+                        dict(mode='ready'), dict(phase_revision=1), dict(progress=[{}]), dict(ordinal=1),
+                        dict(command_id='a'), dict(member_hard_deadline=1), dict(batch_hard_deadline=1),
+                        dict(terminal_sha256='x'), dict(report_started=0), dict(report_renewed=False),
+                        dict(terminal='done'), dict(command_exit='done'), dict(receipt_sha256='x'),
+                        dict(exit={}), dict(interaction=['screen']), dict(batch={}), dict(task_id='')):
+            with self.subTest(changes=changes):
+                state = json.loads(original)
+                state.pop('checksum')
+                state['pending']['run'].update(changes)
+                rt.save(self.state, dict(state, checksum=rt.digest(state)))
+                self.refuse('archive-unstarted', **audit)
+        for changes in (dict(session_id='previous'), dict(boot_id='old'), dict(session_generation=2),
+                        dict(plan_sha256='other'), dict(request_id='other'), dict(commands=[])):
+            state = json.loads(original)
+            state.pop('checksum')
+            q = state['pending']['run']
+            q['stopped_batch'].update(changes)
+            if 'session_id' in changes:
+                q.update(changes)
+            q['batch_sha256'] = self.sha(q['stopped_batch'])
+            rt.save(self.state, dict(state, checksum=rt.digest(state)))
+            self.refuse('archive-unstarted', **dict(audit, batch_sha256=q['batch_sha256']))
+        for changes in (dict(generations={rt.RUNNER: 2}), dict(roles={rt.RUNNER: 'other'}), dict(retired=['runner'])):
+            state = dict(self.s, **changes)
+            rt.save(self.state, dict(state, checksum=rt.digest(state)))
+            self.refuse('archive-unstarted', **audit)
+        self.state.write_bytes(original)
+        self.call('cancel', evidence='user cancelled')
+        self.refuse('archive-unstarted', **audit)
+
+    def test_archive_unstarted_rechecks_registered_report_parent(self):
+        self.setup_v2()
+        parent = self.task / 'verification'
+        parent.mkdir(exist_ok=True)
+        self.register_v2()
+        self.dispatch_v2(write_report=False)
+        self.call('freeze', request_id='run', evidence='revoked')
+        audit = self.unstarted_audit()
+        original = rt.preflight
+        moved = self.task / 'moved'
+
+        def replace_parent(*args):
+            prepared = original(*args)
+            parent.rename(moved)
+            parent.mkdir()
+            return prepared
+
+        # The request directory is absent on both sides of the replacement.
+        with patch.object(rt, 'preflight', replace_parent):
+            self.refuse('archive-unstarted', **audit)
+        receipt = moved / 'run' / '.batch.json'
+        receipt.parent.mkdir(mode=0o700)
+        receipt.write_bytes(b'{}')
+        self.refuse('archive-unstarted', **audit)
+        self.assertEqual(receipt.read_bytes(), b'{}')
+
+    def test_archive_unstarted_refuses_unsafe_or_changing_inventory(self):
+        self.setup_v2()
+        self.register_v2()
+        self.dispatch_v2(write_report=False)
+        self.call('freeze', request_id='run', evidence='revoked')
+        audit = self.unstarted_audit()
+        original = rt.preflight
+
+        def race(*args):
+            prepared = original(*args)
+            self.folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (self.folder / 'late').touch()
+            return prepared
+
+        for _ in range(2):
+            with patch.object(rt, 'preflight', race):
+                self.refuse('archive-unstarted', **audit)
+            (self.folder / 'late').unlink()
+        for name in ('.batch.json', 'a.json', 'b.results.jsonl', 'other.md', '.tmp'):
+            p = self.folder / name
+            p.write_bytes(b'{}')
+            self.refuse('archive-unstarted', **audit)
+            p.unlink()
+        self.folder.chmod(0o755)
+        self.refuse('archive-unstarted', **audit)
+        self.folder.chmod(0o700)
+        self.report.symlink_to('missing')
+        self.refuse('archive-unstarted', **audit)
+        self.report.unlink()
+        os.mkfifo(self.report)
+        self.refuse('archive-unstarted', **audit)
+        self.report.unlink()
+        os.link(self.asset, self.report)
+        self.refuse('archive-unstarted', **dict(audit, report_sha256=hashlib.sha256(b'original').hexdigest()))
+        self.report.unlink()
+        self.folder.rmdir()
+        self.folder.symlink_to('missing')
+        self.refuse('archive-unstarted', **audit)
+        self.folder.unlink()
+        self.call('archive-unstarted', **audit)
+        self.assertFalse(self.folder.exists())
+
+    def test_archive_unstarted_cannot_erase_a_checkpoint_after_receipt_loss(self):
+        self.prepare_batch()
+        self.write_batch(('claimed', 'pending'), 'running')
+        self.call('checkpoint', **dict(self.msg, ordinal=1, seconds=20, command_id='a', evidence='running'))
+        self.call('freeze', request_id='run', evidence='revoked')
+        for name in ('a.json', '.batch.json'):
+            (self.folder / name).unlink()
+        self.refuse('archive-unstarted', **self.unstarted_audit())
+
     def test_frozen_rejection_can_exit_without_report_but_cannot_be_reused(self):
         self.prepare_batch()
         self.write_batch(('not_run', 'not_run'), 'stopped', 'preflight_rejected')

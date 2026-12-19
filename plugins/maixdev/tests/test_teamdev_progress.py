@@ -390,6 +390,47 @@ class Progress(unittest.TestCase):
         self.assertFalse(self.s['recoveries'])
         self.assertEqual(counts, self.s['retries'])
 
+    def test_unstarted_archive_at_rebuild_limit_preserves_original_recovery(self):
+        r = self.r
+        args = self.manual_recovery()
+        ready = r.request(rt.RUNNER, 'failed', 'ready')
+        self.call('freeze', **ready)
+        self.call('exit', **ready)
+        self.call('rebuild', **ready, not_cancelled=True)
+        r.bind(rt.RUNNER, 'fresh')
+        r.register_v2('unstarted')
+        r.dispatch_v2(write_report=False)
+        self.call('freeze', request_id='unstarted', evidence='pause')
+        before = self.s
+        self.assertEqual(before['retries'][rt.RUNNER]['U1']['rebuilds'], 2)
+        self.call('archive-unstarted', **r.unstarted_audit())
+        self.assertFalse(r.folder.exists() or self.s['pending'])
+        for key in ('recoveries', 'retries', 'roles', 'generations', 'progress', 'phase_revision'):
+            self.assertEqual(self.s[key], before[key])
+        self.assertEqual(self.s['recoveries'][rt.RUNNER]['request_id'], 'source')
+        self.assert_checked()
+        self.refuse('task-complete', item='U01-T1', decision='pass', evidence='no proof', batch_refs=[])
+        r.register_v2('replacement')
+        self.call('authorize-batch', **r.auth)
+        self.call('withdraw', request_id='replacement', evidence='choose rework')
+        self.s['recoveries'][rt.RUNNER] = dict(mode='work', step='U1')
+        rt.save(r.state, dict(self.s, checksum=rt.digest(self.s)))
+        self.refuse('phase', phase='test', unit='U01', evidence='wrong source', reopen_ref='repair',
+                    recovery_request_id='unstarted')
+        for change in (dict(unstarted={}), dict(finished_revision=0), dict(progress=[{}]),
+                       dict(finished_revision=self.s['history']['source']['finished_revision'])):
+            state = json.loads(json.dumps(self.s))
+            state['history']['unstarted'].update(change)
+            rt.save(r.state, dict(state, checksum=rt.digest(state)))
+            self.refuse('phase', phase='test', unit='U01', evidence='ambiguous', **args)
+        rt.save(r.state, dict(self.s, checksum=rt.digest(self.s)))
+        self.phase('red', **args)
+        self.assertEqual(self.s['recoveries'][rt.RUNNER]['request_id'], 'source')
+        self.phase('test', unit='U01', **args)
+        self.assertFalse(self.s['recoveries'])
+        self.assertEqual(self.s['retries'], before['retries'])
+        self.assert_checked()
+
     def test_same_phase_recovery_ends_only_after_current_work_concludes(self):
         r = self.r
         args = self.manual_recovery()

@@ -813,9 +813,19 @@ def recovery_source(s, a):
     check(rid in work and all(type(q['finished_revision']) is int and 0 < q['finished_revision'] <= s['revision']
                               for q in work.values()), 'missing runner recovery history')
     q = work[rid]
-    check(all(k == rid or prior['finished_revision'] < q['finished_revision'] for k, prior in work.items())
-          and q['step'] == recovery['step'] and q['outcome'] in {'restore', 'rebuild', 'manual-resume'}
+    check(q['step'] == recovery['step'] and q['outcome'] in {'restore', 'rebuild', 'manual-resume'}
           and 'batch_sha256' in q and text(q['evidence']), 'obsolete or ambiguous runner recovery')
+    for k, later in work.items():
+        if k == rid or later['finished_revision'] < q['finished_revision']:
+            continue
+        # Only an audited non-start can leave an earlier recovery authoritative.
+        check(later['finished_revision'] > q['finished_revision'] and later['outcome'] == 'abandoned-unstarted',
+              'obsolete or ambiguous runner recovery')
+        audit = later['unstarted']
+        fields(audit, UNSTARTED_FIELDS | {'inventory'})
+        entry = {key: later[key] for key in context(s)}
+        check(audit['evidence'] == later['evidence']
+              and audit['inventory'] == unstarted_inventory(s, k, later, audit, entry), 'changed non-start audit')
     counts = s['retries'][RUNNER][q['step']]
     check(type(counts['restores']) is int and 0 <= counts['restores'] <= 1
           and type(counts['rebuilds']) is int and 0 <= counts['rebuilds'] <= 2
@@ -1361,6 +1371,56 @@ def batch_binding(s, rid, q, entry):
     return spec
 
 
+UNSTARTED_FIELDS = set('request_id role generation agent_id input_id evidence task_id batch_sha256 report_sha256 '
+                       'terminal process_audit no_writers side_effects not_cancelled process_state'.split())
+
+
+def unstarted_inventory(s, rid, q, audit, entry):
+    match(q, audit)
+    traces = {'ordinal', 'command_id', 'member_hard_deadline', 'batch_hard_deadline', 'terminal_sha256',
+              'report_started', 'report_renewed', 'terminal', 'command_exit', 'receipt_sha256', 'exit',
+              'interaction_ref', 'usable'}
+    check(q['phase'] in VERIFICATION and text(q['frozen']) and q['acked'] is True and text(q['ack_evidence'])
+          and q['progress'] == [] and not traces.intersection(q),
+          'expected a frozen acknowledged request without execution traces')
+    spec = batch_binding(s, segment(rid), q, entry)
+    unique([segment(c['id']) for c in spec['commands']])
+    check(audit['request_id'] == rid and audit['task_id'] == q['task_id'] and audit['batch_sha256'] == q['batch_sha256']
+          and audit['not_cancelled'] is True and audit['process_state'] == 'absent'
+          and all(text(audit[k]) for k in ('evidence', 'terminal', 'process_audit', 'no_writers', 'side_effects')),
+          'missing non-start or side-effect audit')
+    report = Path(q['report'])
+    folder = report.parent
+    # A replacement ancestor can hide receipts even when the request directory is absent.
+    anchor, expected = q['files'][str(report)]
+    check(anchor in (str(folder), str(folder.parent), s['task_dir']) and track(Path(anchor), True)
+          and identity(Path(anchor)) == expected, 'report grant directory changed')
+    if track(folder, True):
+        check(stat.S_IMODE(folder.lstat().st_mode) == 0o700 and all(p == report for p in folder.iterdir()),
+              'unsafe directory or unexpected execution evidence')
+    files, _ = inventory(folder, spec)
+    check(files[report.name] == audit['report_sha256'] and all(v is None for k, v in files.items() if k != report.name),
+          'report changed or execution evidence present')
+    return files
+
+
+def archive_unstarted(s, rid, q, a):
+    fields(a, COMMON | UNSTARTED_FIELDS)
+    check(s['schema'] == 2 and s['phase'] in VERIFICATION and rid not in s['history']
+          and q.get('frozen') and q.get('stopped_batch') and 'task_id' in q and q['acked'] is True
+          and positive(q['ack_time']) <= s['updated'] and not {'outcome', 'unstarted', 'finished_revision'}.intersection(q)
+          and q['session_id'] == s['session_id'] and q['generation'] == s['generations'][RUNNER]
+          and q['agent_id'] == s['roles'][RUNNER] and q['agent_id'] not in s['retired']
+          and q['stopped_batch']['session_generation'] == s['session_generation']
+          and q['stopped_batch']['boot_id'] == s['boot_id']
+          and ('progress' not in s or s['progress']['entry_revision'] == s['phase_revision']),
+          'expected the current frozen runner batch')
+    audit = {k: a[k] for k in UNSTARTED_FIELDS}
+    audit['inventory'] = unstarted_inventory(s, rid, q, audit, context(s))
+    q['unstarted'] = audit
+    archive(s, rid, 'abandoned-unstarted', a['evidence'])
+
+
 def runner_proof(s, q, a, manual_boot, confirmation):
     match(q, a)
     check(not {'command_id', 'command', 'command_sha256', 'receipt_sha256', 'stopped_command'}.intersection(a),
@@ -1562,6 +1622,9 @@ def update_request(root, s, a, now):
     if action == 'launched':
         check(q['dispatched'] is not None and 'task_id' not in q, 'unexpected host task')
         q['task_id'] = text(a['task_id'])
+        return
+    if action == 'archive-unstarted':
+        archive_unstarted(s, rid, q, a)
         return
     if action == 'exit':
         check(q.get('frozen') and 'exit' not in q, 'freeze before certifying exit')
@@ -1806,7 +1869,7 @@ def document(s, a):
 def preflight(root, task, session, a):
     action = a['action']
     original = {'phase', 'request', 'authorize-batch', 'checkpoint', 'progress', 'finish', 'exit',
-                'resume', 'archive-cancelled'}
+                'resume', 'archive-cancelled', 'archive-unstarted'}
     if action not in original | PROGRESS_ACTIONS:
         return None
     s = read_state(task)

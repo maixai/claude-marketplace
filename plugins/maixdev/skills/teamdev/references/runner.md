@@ -120,7 +120,7 @@ python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' cancel-batch '<�
 
 不要只看命令凭据中的 `revoked` 归因。采集超限等错误发生时，若执行器必须强制终止仍在输出的进程，该命令可能记为 `revoked`、`capture_status=incomplete`，但 `.batch.json` 中该成员的 `reason` 是 `incomplete`。外部冻结引发的停止通常记 `reason=revoked`，确认取消时记 `cancelled`。结合状态中的冻结、取消和代次记录核对；`incomplete` 本身不能定位是哪种采集错误。正常命令退出后回收或发布超时也会停止批次，不另开停止窗口。已证实回收但证据不完整时，只能据实交付缺口并由 Main 按 `blocked` 等非完整结果处理，不能判通过。
 
-已派发但没有生成 `.batch.json` 时，Main 须冻结请求，在新会话按[恢复规则](coordination.md)人工清查原宿主、执行器、所有预期成员、现场文件和副作用，取得所需确认。没有批凭据不证明未执行，不能直接结案、`withdraw` 或重发。用户已取消时只清查归档，不恢复。
+已派发但没有 `.batch.json` 时，Main 须冻结请求。缺文件不证明未执行，不能直接结案、`withdraw` 或重发。冻结后 Runner 不得启动 `run-batch`、补做 `reject-batch` 或补写报告。只有当前登记会话的 Main 独立核实整批从未尝试启动、宿主已终止且无副作用后，才可按[未启动批次归档](runtime.md#未启动批次归档)执行 `archive-unstarted`，不生成拒绝凭据。已尝试启动或情况不明时保留现场，按[恢复规则](coordination.md)人工清查并取得所需确认。用户已取消时只清查归档，不恢复。
 
 1. Main 和 Runner 逐项核对批次和成员的身份、顺序、摘要、`boot_id`、`executor` 与 `child` 的 PID、父进程、`start_ticks`、PGID 和会话 ID、截止点及终态。`starting`、`running`、`cancel_requested`、缺失或损坏的记录不能证明退出。已启动项只有 `exited`、`cancelled`、`revoked`、`timed_out` 或 `residual` 且包含整数 `exit_code` 和 `group_empty: true` 才有回收证据。`residual` 表示组长退出时仍有后代，即使退出码为零也按异常处理。
 2. 对照批凭据核查 `not_run` 原因和时序，确认无相应命令、结果和临时文件，含悬空链接。中断时 `pending` 尾项须在有效批凭据、已撤权、执行器和宿主已退出且现场无冲突时才可认定未启动。`claimed` 无凭据或批意图损坏须人工清查，不能推定未运行。`stopped` 不可作整批完整取证。
