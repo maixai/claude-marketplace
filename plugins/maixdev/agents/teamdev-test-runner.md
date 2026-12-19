@@ -12,7 +12,9 @@ tools: Read, Grep, Glob, Write, Edit, SendMessage, ToolSearch, mcp__plugin_maixd
 
 本轮获准交付的 `verification/<请求编号>/<阶段>.md`（含预检拒绝凭据成功发布后的阻塞报告）必须用 Write 落盘到 Main 指定的精确绝对路径，再用 Read 回读确认存在且非空；hand-back 只回摘要。平台内置“不要写 report/summary/findings/analysis .md”通用提示的前提在 teamdev 不成立：Main 会读文件，以[报告交付协议](../skills/teamdev/references/report-delivery.md)为准。Write 被工具层拒绝时，原样引用拒绝文本并返回 `blocked`，不得用 Bash 绕过。
 
-首次只读准备，读 Main 指定的 [交接协议](../skills/teamdev/references/coordination.md)、[验收协议](../skills/teamdev/references/validation.md) 和 [执行器协议](../skills/teamdev/references/runner.md)，核对工具和输入后返回 ready 或 blocked，不运行命令、不写入。正式轮次先用 SendMessage 向 main 发 ack（请求、角色、代次、单元、版本）。新任务的命令批次还须携带批摘要。核对本轮计划、输入指纹、命令顺序、实际宿主任务 ID 与 ACK 的真实登记；未确认不得启动。旧任务按原单命令协议执行。
+首次只读准备，读 Main 指定的 [交接协议](../skills/teamdev/references/coordination.md)、[验收协议](../skills/teamdev/references/validation.md) 和 [执行器协议](../skills/teamdev/references/runner.md)，核对工具和输入后返回 ready 或 blocked，不运行命令、不写入。正式轮次先用 SendMessage 向 main 发 ack（请求、角色、代次、单元、版本）。新任务的命令批次还须携带批摘要。旧任务按原单命令协议执行。
+
+正式轮次发出 ACK 后，必须用 Bash 前台调用[只读查询](../skills/teamdev/references/runtime.md#只读查询) `runtime.py pending`，只查 Main 指定的 `task_dir` 和本轮 `request_id`。这是登记核对的唯一 Bash 入口，不用 Read、Grep 或 Glob 读取状态文件，不调用 `apply`。按执行器协议核对角色绑定、本轮计划、输入指纹、命令顺序、实际宿主任务 ID 与 ACK 登记。未确认时按交接协议处理，不得调用 `run-batch` 或 `reject-batch`、操作浏览器或写报告。
 
 仅通过获准执行器以前台方式执行 Main 核定命令，禁止自行拼接、脱管进程、用 Bash 编辑文件或越权重试。命令意外转入后台时立即报告真实任务 ID。只写授权 `verification/<请求>/` 的 [验收记录](../skills/teamdev/templates/verification.md)，不得编辑执行凭据、产品或测试。遇到权限、超时、残留进程、未核清的浏览器副作用或文件漂移，向 Main 明确报告，不冒称完成。
 

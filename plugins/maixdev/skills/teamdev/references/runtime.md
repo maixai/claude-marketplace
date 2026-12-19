@@ -20,6 +20,20 @@ TEAMDEV_JSON
 
 以下操作不需修订号，不建目录、不取写锁、不启动团队。只查已确认的范围。
 
+**单请求登记核对**必须使用独立入口 `runtime.py pending`，不是 `apply` 的动作。Main 或正式轮次的 Runner 用 Bash 前台调用，只传本轮任务绝对路径和请求编号，不需要 `CLAUDE_PLUGIN_DATA`。示例中的路径和编号须替换为实际交接值。
+
+```bash
+python3 -I -B '<插件绝对路径>/scripts/teamdev/runtime.py' pending <<'TEAMDEV_JSON'
+{"task_dir":"/docs/maixdev/teamdev/order-01","request_id":"baseline-1"}
+TEAMDEV_JSON
+```
+
+- 成功返回一个 JSON 对象。顶层是任务、会话、阶段、修订号、`request_id` 及该角色的 `bound_agent_id`、`current_generation`。`pending` 直接是这一条登记；`pending.task_id` 是启动后登记的宿主任务 ID。`files` 只列精确授权路径，`frozen` 为布尔值。旧记录没有的 `entry_revision` 不补造。
+- 活跃批次的 `pending.batch` 包含 `batch_budget`、`host_timeout` 和有序 `commands`。每项列出编号、目录、超时、类型、依赖、完整命令的 `command_sha256` 及 `capture` 的格式、通道与限额。原始参数、采集规则、证据和冻结原因不回显。交接和登记中的标识（含 `input_id`）、路径及检查编号必须不含密钥。
+- 请求不在 `pending` 时退出码为 `2`，标准错误为 `teamdev: request not pending`，不回查历史。查询失败或输出不完整时不据此授权，按[交接协议](coordination.md)处理。
+
+下列只读操作仍由 Main 通过 `apply` 调用：
+
 - `{"action":"candidates","base_dir":"/docs/maixdev/teamdev"}`：只列已确认文档根直接子目录下有记录的 `task_dirs`。不跟随链接；根不存在返回空数组。多个候选让用户选，不全盘搜索。
 - `{"action":"status","task_dir":"/docs/maixdev/teamdev/order-01"}`：返回最后一次提交的状态（不含内部校验和）。查 `phase`、`unit`、`events`、`approval`、`pending`、`history`、`recoveries`、`retries`、`route_checks` 和 `monitor`，对照版本化文档及 `tasks.md`。这些只是记录，不是在线或已通过证明。记录缺失、损坏或路径变化不得自行初始化覆盖。
 - `observation` 加 `session_id, agent_id`：返回本会话真实 `SubagentStart` 观察的 `session_id, agent_id, agent_type`，缺失即不能绑定。

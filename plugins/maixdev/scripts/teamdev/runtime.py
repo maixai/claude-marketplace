@@ -1842,6 +1842,56 @@ def preflight(root, task, session, a):
     return before, boot, now, s, markers, doc
 
 
+def scalar(value):
+    check(not isinstance(value, (dict, list)), 'expected a scalar field')
+    return value
+
+
+def pending_command(c, batch=False):
+    result = dict(id=segment(c['id']), cwd=text(c['cwd']), timeout=positive(c['timeout']), command_sha256=digest(c))
+    if batch:
+        unique(c['requires'], empty=True)
+        cap = c['capture']
+        limits = {k: positive(cap['limits'][k]) for k in ('event_bytes', 'output_bytes', 'buffer_bytes')}
+        result.update(kind=text(c['kind']), requires=c['requires'],
+                      capture=dict(format=scalar(cap['format']), stream=scalar(cap['stream']), limits=limits))
+    return result
+
+
+def pending(a):
+    fields(a, ('task_dir', 'request_id'))
+    rid = segment(a['request_id'])
+    s = read_state(path(a['task_dir'], True))
+    check(rid in s['pending'], 'request not pending')
+    q = s['pending'][rid]
+    role = q['role']
+    result = {k: scalar(s[k]) for k in ('schema', 'revision', 'task_id', 'task_dir', 'workspace', 'session_id',
+                                        'session_generation', 'phase', 'unit')}
+    result.update(phase_revision=scalar(s.get('phase_revision')), scope=scalar(s.get('scope')), request_id=rid,
+                  bound_agent_id=scalar(s['roles'].get(role)), current_generation=scalar(s['generations'][role]))
+    if 'entry_revision' in s.get('progress', {}):
+        result['entry_revision'] = scalar(s['progress']['entry_revision'])
+
+    view = {k: scalar(q[k]) for k in ('role', 'mode', 'generation', 'agent_id', 'session_id', 'input_id', 'step',
+                                      'phase', 'unit', 'acked', 'dispatched', 'deadline')}
+    for k in ('task_id', 'ack_time', 'phase_revision', 'entry_revision', 'scope', 'plan_sha256', 'input_stamp',
+              'report', 'batch_sha256'):
+        if k in q:
+            view[k] = scalar(q[k])
+    for k in ('checks', 'interaction'):
+        if k in q:
+            unique(q[k])
+            view[k] = q[k]
+    view.update(files=list(q['files'].keys()), frozen=bool(q.get('frozen')))
+    if 'batch' in q:
+        b = q['batch']
+        view['batch'] = dict(batch_budget=positive(b['batch_budget']), host_timeout=positive(b['host_timeout']),
+                             commands=[pending_command(c, batch=True) for c in b['commands']])
+    if 'command' in q:
+        view['command'] = pending_command(q['command'])
+    return dict(result, pending=view)
+
+
 def apply(a):
     action = text(a['action'])
     if action == 'candidates':
@@ -1993,7 +2043,8 @@ def edit(e):
 def main():
     command = sys.argv[1] if len(sys.argv) == 2 else None
     try:
-        result = {'observe': observe, 'apply': apply, 'hook': edit}[command](json.load(sys.stdin, object_pairs_hook=unique_fields))
+        handler = {'observe': observe, 'apply': apply, 'pending': pending, 'hook': edit}[command]
+        result = handler(json.load(sys.stdin, object_pairs_hook=unique_fields))
         if result is not None:
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
         return 0

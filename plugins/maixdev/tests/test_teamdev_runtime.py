@@ -177,6 +177,107 @@ class Runtime(unittest.TestCase):
         self.assertEqual(duplicate.returncode, 2)
         self.assertEqual(rt.apply(self.payload('status')), state)
 
+    def query_pending(self, rid, expected=0, **extra):
+        before = self.state.read_bytes(), rt.marker(self.state.stat())
+        payload = dict(task_dir=str(self.task), request_id=rid, **extra)
+        result = subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), 'pending'],
+                                input=json.dumps(payload), text=True, capture_output=True, timeout=5, env={})
+        self.assertEqual((self.state.read_bytes(), rt.marker(self.state.stat())), before)
+        self.assertNotIn('PRIVATE', result.stdout + result.stderr)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        if expected:
+            self.assertEqual(result.stdout, '')
+            return result.stderr
+        self.assertEqual(result.stderr, '')
+        self.assertLess(len(result.stdout), 4096)
+        return json.loads(result.stdout)
+
+    def test_pending_cli_projects_runner_after_large_single_line_history(self):
+        self.setup_v2()
+        self.register_v2()
+        self.commands.reverse()
+        self.commands[1]['requires'] = ['b']
+        self.commands[0]['argv'].append('--token=PRIVATE')
+        self.commands[0]['capture']['approval_ref'] = 'PRIVATE'
+        self.auth['effects_ref'] = 'PRIVATE'
+        self.dispatch_v2(write_report=False)
+        self.s['history']['PRIVATE'] = {'evidence': 'x' * 300_000}
+        self.s['pending']['run']['api_key'] = 'PRIVATE'
+        rt.save(self.state, dict(self.s, checksum=rt.digest(self.s)))
+        raw = self.state.read_bytes()
+        self.assertEqual(len(raw.splitlines()), 1)
+        self.assertGreater(raw.index(b'"pending":'), 300_000)
+
+        view = self.query_pending('run')
+        for key in ('schema', 'task_id', 'task_dir', 'workspace', 'session_id', 'session_generation',
+                    'revision', 'phase', 'unit', 'scope', 'phase_revision'):
+            self.assertEqual(view[key], self.s[key])
+        self.assertEqual(view['entry_revision'], self.s['progress']['entry_revision'])
+        self.assertEqual((view['request_id'], view['bound_agent_id'], view['current_generation']),
+                         ('run', 'runner', 1))
+        q = view['pending']
+        for key in ('role', 'mode', 'generation', 'agent_id', 'session_id', 'task_id', 'input_id', 'phase',
+                    'unit', 'phase_revision', 'entry_revision', 'acked', 'dispatched', 'deadline',
+                    'plan_sha256', 'input_stamp', 'batch_sha256', 'checks', 'report'):
+            self.assertEqual(q[key], self.s['pending']['run'][key])
+        self.assertIs(q['frozen'], False)
+        self.assertEqual(q['files'], [str(self.report)])
+        batch = q['batch']
+        self.assertEqual((batch['batch_budget'], batch['host_timeout']), (160, 225))
+        self.assertEqual([c['id'] for c in batch['commands']], ['b', 'a'])
+        for item, cmd in zip(batch['commands'], self.commands):
+            capture = {k: cmd['capture'][k] for k in ('format', 'stream', 'limits')}
+            self.assertEqual(item, dict(id=cmd['id'], cwd=cmd['cwd'], timeout=cmd['timeout'], kind=cmd['kind'],
+                                        requires=cmd['requires'], capture=capture, command_sha256=self.sha(cmd)))
+        self.assertFalse(self.folder.exists())
+
+        self.call('freeze', request_id='run', evidence='PRIVATE')
+        frozen = self.query_pending('run')['pending']
+        self.assertIs(frozen['frozen'], True)
+        self.assertNotIn('batch', frozen)
+        self.assertNotIn('stopped_batch', frozen)
+
+    def test_pending_cli_isolates_concurrent_roles_and_fails_closed(self):
+        self.start()
+        self.stage('review')
+        for role, rid in zip(rt.REVIEWS, ('PRIVATE', 'mine')):
+            self.bind(role, 'agent-' + rid)
+            msg = self.request(role, rid)
+        self.assertIs(self.query_pending('mine')['pending']['acked'], False)
+        self.call('ack', **msg)
+        view = self.query_pending('mine')
+        self.assertEqual(view['bound_agent_id'], 'agent-mine')
+        self.assertIs(view['pending']['acked'], True)
+        self.assertEqual(view['pending']['input_id'], 'v1')
+        self.assertNotIn('batch', view['pending'])
+        for rid in ('missing', 'startup-agent-mine'):
+            self.assertIn('request not pending', self.query_pending(rid, expected=2))
+        self.query_pending('mine', expected=2, action='status')
+        self.state.write_bytes(self.state.read_bytes().replace(b'agent-mine', b'forged'))
+        self.assertIn('damaged control record', self.query_pending('mine', expected=2))
+
+    def test_pending_cli_browser_without_batch(self):
+        self.setup_v2(browser=True)
+        self.register_v2(interaction=['screen'])
+        self.dispatch_v2(interaction=True, write_report=False)
+        q = self.query_pending('run')['pending']
+        self.assertEqual(q['interaction'], ['screen'])
+        self.assertNotIn('batch', q)
+        self.assertNotIn('batch_sha256', q)
+
+    def test_pending_cli_legacy_command_without_arguments(self):
+        self.start('baseline')
+        self.bind(rt.RUNNER, 'runner')
+        msg = self.request(rt.RUNNER, 'run1', files=[self.task / 'verification/run1/report.md'])
+        cmd = dict(id='c1', argv=['example', 'PRIVATE'], timeout=10, cwd=str(self.work))
+        self.call('authorize-command', request_id='run1', command=cmd, stop_method='cancel')
+        self.call('ack', **msg)
+        view = self.query_pending('run1')
+        self.assertEqual(view['schema'], 1)
+        self.assertNotIn('entry_revision', view)
+        self.assertEqual(view['pending']['command'], dict(id='c1', cwd=str(self.work), timeout=10,
+                                                        command_sha256=self.sha(cmd)))
+
     def test_read_only_status_ownership_and_revision_contention(self):
         with self.assertRaises(FileNotFoundError):
             rt.apply(self.payload('status'))
