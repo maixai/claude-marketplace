@@ -399,9 +399,59 @@ class Runtime(unittest.TestCase):
             self.refuse('monitor-ready', monitor_generation=gen, task_id='m', timer_id='timer', duration=1800)
             self.call('monitor-failed', monitor_generation=gen, evidence='timer')
         self.refuse('monitor-start')
+        audit = dict(evidence='timer fixed; no residual processes', user_confirmation='approved reset')
+        self.refuse('monitor-reset', **audit)
+        self.call('withdraw', request_id='r1', evidence='never dispatched')
+        for key in audit:
+            self.refuse('monitor-reset', **{k: v for k, v in audit.items() if k != key})
+            for value in ('', ' ', 'bad\ntext', True):
+                self.refuse('monitor-reset', **{**audit, key: value})
+        self.refuse('monitor-reset', **audit, role=rt.ARCH)
+        self.refuse('monitor-reset', **audit, session_id='s2')
+        self.refuse('monitor-reset', **audit, expected_revision=self.s['revision'] - 1)
+        self.now -= 1
+        self.refuse('monitor-reset', **audit)
+        self.now += 1
         self.call('cancel', evidence='user')
+        self.refuse('monitor-reset', **audit)
         self.call('close')
         self.refuse('monitor-start')
+        # Restore the fixture indexes so only the closed phase blocks the reset.
+        for p in rt.indexes(rt.store(), self.s):
+            rt.save(p, rt.owner(self.s))
+        self.refuse('monitor-reset', **audit)
+
+    def test_monitor_reset_preserves_state_and_requires_fresh_readiness(self):
+        self.start()
+        self.bind()
+        audit = dict(evidence='fault resolved; all tasks exited', user_confirmation='reset approved')
+        self.call('monitor-failed', monitor_generation=1, evidence='watch error')
+        self.monitor()
+        self.refuse('monitor-reset', **audit)
+        self.call('monitor-failed', monitor_generation=2, evidence='unexpected exit')
+        self.refuse('monitor-start')
+        before = self.s
+        self.assertEqual(before['monitor_failures'], 2)
+        self.now += 1
+        self.call('monitor-reset', **audit)
+        event = dict(event='monitor-reset', previous_failures=2, **audit)
+        expected = dict(before, monitor_failures=0, events=before['events'] + [event],
+                        revision=before['revision'] + 1, updated=self.now)
+        self.assertEqual(self.s, expected)
+        self.assertEqual(rt.read_state(self.task), expected)
+
+        self.call('request', role=rt.ARCH, request_id='work', step='U1', input_id='v1', mode='work', files=[])
+        self.call('monitor-start')
+        self.assertEqual(self.s['monitor_generation'], 3)
+        ready = dict(task_id='new-monitor', timer_id='new-timer', duration=1800)
+        self.refuse('monitor-ready', monitor_generation=2, **ready)
+        self.refuse('dispatched', request_id='work')
+        self.call('monitor-ready', monitor_generation=3, **ready)
+        self.call('dispatched', request_id='work')
+        self.call('monitor-failed', monitor_generation=3, evidence='watch error')
+        self.refuse('monitor-reset', **audit)
+        self.call('freeze', request_id='work', evidence='checking exit')
+        self.refuse('monitor-reset', **audit)
 
     def test_three_reviewers_and_single_consult_readonly_until_route_check(self):
         self.start()

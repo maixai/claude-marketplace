@@ -933,6 +933,13 @@ def live(s, now):
 
 def monitor(s, a, now):
     action, m = a['action'], s['monitor']
+    if action == 'monitor-reset':
+        fields(a, COMMON | {'evidence', 'user_confirmation'})
+        check(m is None and not s['pending'], 'active monitor or pending requests')
+        s['events'].append(dict(event=action, previous_failures=s['monitor_failures'],
+                                evidence=text(a['evidence']), user_confirmation=text(a['user_confirmation'])))
+        s['monitor_failures'] = 0
+        return
     if action == 'monitor-start':
         check(s['phase'] in WORK, 'no monitoring during human gates or summary')
         check(not m and s['monitor_failures'] <= 1, 'monitor active or restart limit reached')

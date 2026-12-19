@@ -160,6 +160,10 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 
 - `monitor-start` 无附加字段，返回新 `monitor_generation`，尚未 ready。按[交接协议](coordination.md)启动同代 Monitor 和一次性后台计时任务。只在收到同代真实就绪时 `monitor-ready` 加 `monitor_generation, task_id, timer_id, duration`，后者是实际有效秒数，最多 1800；登记起 30 秒内未确认按失败处置。确认后取消计时任务。监测任务 ID 与角色任务 ID 分开。
 - 预期停止或续接用 `monitor-stop`，异常用 `monitor-failed`，均传 `monitor_generation, evidence` 并在宿主核实退出。脚本不启动或停止宿主工具。人工审批、无待办、总结或取消时关闭。异常最多重启一次。续接前先处理所有到期请求，再 `monitor-start`、确认就绪；不重置业务截止点。只处理当前活动代次、请求和截止点对应的事件。
+- `monitor-reset` 仅限当前登记会话的 Main。先核实真实会话身份，不得借用会话 ID；核实上次故障已处置、监测任务、计时任务及相关进程均无残留，并取得用户对本次重置的明确确认。脚本不鉴别实际调用者，也不证明退出。
+  - 任务须未取消、未关闭，`monitor` 为 `null`，`pending` 全空（包括未派发和冻结的请求）。只有确认从未派发的意图可按原协议 `withdraw`；其余请求正常对账，不得清空记录绕过检查。
+  - 除变更公共字段外，必须且只能传 `evidence`（核实及处置依据）和 `user_confirmation`（本次用户确认的引用）。两项都须为非空白文本，不能含 U+0000 至 U+001F 的字符。
+  - 成功时仅将 `monitor_failures` 清零，向 `events` 追加 `event=monitor-reset`、原计数 `previous_failures` 和两项依据，不自动启动监测。需要派工时，仍须 `monitor-start`，收到同代真实 Monitor 的 `ready` 后登记 `monitor-ready`，再派发。
 - `boot_id` 是 Linux 本次系统启动标识，时间是同次启动的单调时钟绝对秒。派发后 120 秒未确认、确认或有效进展后 600 秒无更新需诊断，非自动判死。只读调研确无新事实且已到期，最多一次 `grace` 加消息公共字段，说明依据，再给 600 秒。长命令用 `checkpoint` 加消息公共字段和有限正数 `seconds`，脚本按本轮 `running` 凭据的硬期限截断。无确认、无进展、已到期均不能直接复制请求重试。时钟回退、启动标识变化或无法核实时写入阻塞，保留原期限对账。
 
 ## 冻结、恢复与关闭
