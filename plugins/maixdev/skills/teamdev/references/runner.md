@@ -122,7 +122,7 @@ python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' cancel-batch '<�
 
 已派发但没有 `.batch.json` 时，Main 须冻结请求。缺文件不证明未执行，不能直接结案、`withdraw` 或重发。冻结后 Runner 不得启动 `run-batch`、补做 `reject-batch` 或补写报告。只有当前登记会话的 Main 独立核实整批从未尝试启动、宿主已终止且无副作用后，才可按[未启动批次归档](runtime.md#未启动批次归档)执行 `archive-unstarted`，不生成拒绝凭据。已尝试启动或情况不明时保留现场，按[恢复规则](coordination.md)人工清查并取得所需确认。用户已取消时只清查归档，不恢复。
 
-1. Main 和 Runner 逐项核对批次和成员的身份、顺序、摘要、`boot_id`、`executor` 与 `child` 的 PID、父进程、`start_ticks`、PGID 和会话 ID、截止点及终态。`starting`、`running`、`cancel_requested`、缺失或损坏的记录不能证明退出。已启动项只有 `exited`、`cancelled`、`revoked`、`timed_out` 或 `residual` 且包含整数 `exit_code` 和 `group_empty: true` 才有回收证据。`residual` 表示组长退出时仍有后代，即使退出码为零也按异常处理。
+1. Main 和 Runner 逐项核对批次和成员的身份、顺序、摘要、`boot_id`、`executor` 与 `child` 的 PID、父进程、`start_ticks`、PGID 和会话 ID、截止点及终态。`starting`、`running`、`cancel_requested`、缺失或损坏的记录不能证明退出。已启动项只有 `exited`、`cancelled`、`revoked`、`timed_out` 或 `residual` 且包含整数 `exit_code` 和 `group_empty: true` 才有回收证据。`residual` 仅表示组长退出后仍有存活的后代（包括已脱离原进程组或会话的后代），即使组长退出码为零也按异常处理。已退出但尚未回收的僵尸进程不算残余写入者。若仅有僵尸进程，执行器回收后按正常流程完成采集。
 2. 对照批凭据核查 `not_run` 原因和时序，确认无相应命令、结果和临时文件，含悬空链接。中断时 `pending` 尾项须在有效批凭据、已撤权、执行器和宿主已退出且现场无冲突时才可认定未启动。`claimed` 无凭据或批意图损坏须人工清查，不能推定未运行。`stopped` 不可作整批完整取证。
 3. 对照宿主终态和实际文件，含未跟踪、删除、测试、快照及判定配置，确认无残余写入，另查浏览器及外部副作用。必要时仅对本任务获准停止的确切宿主任务使用 `TaskStop`，不得按旧 PID 猜测目标。停止成功、列表消失和超时都不是退出证明。
 4. 从要求停止起 60 秒内不能证明退出，或缺少有效任务 ID、凭据或工具时，保留现场，列出未决对象并阻塞自动调度。按[恢复规则](coordination.md)交 Main 人工核对，不能以新请求或重建绕过；用户主动取消绝不自动恢复。

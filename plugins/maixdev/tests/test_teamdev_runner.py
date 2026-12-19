@@ -20,6 +20,13 @@ PYTHON = [sys.executable, "-I", "-B"]
 ROLE = "maixdev:teamdev-test-runner"
 WRITE = "from pathlib import Path; Path('marker').write_text('started')"
 WAIT = WRITE + "; import time; time.sleep(3)"
+ZOMBIE = """
+import os
+child = os.fork()
+if not child:
+    os._exit(0)
+os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+"""
 DETACHED = (
     "import os,time; from pathlib import Path; "
     "Path('detached.pid').write_text(str(os.getpid())); "
@@ -257,6 +264,16 @@ class RunnerTest(TaskFixture):
                 self.receipt.unlink()
                 self.state["generations"][ROLE] = 1
                 self.pending["command"] = self.command
+
+    def test_adopted_zombie_is_not_residual(self):
+        self.command["argv"][-1] = ZOMBIE
+        self.save()
+        outcome = self.invoke()
+        record = self.record()
+        self.assertEqual(record["exit_code"], 0)
+        self.assertTrue(record["group_empty"])
+        self.assertEqual(record["status"], "exited")
+        self.assertEqual(outcome.returncode, 0, outcome)
 
     def test_timeout_and_unexpected_residual_writer_are_reaped(self):
         writer = "import time; f=open('marker','a'); [(f.write('x'),f.flush(),time.sleep(.01)) for i in range(300)]"
@@ -714,6 +731,50 @@ r.Receipt.lock = pause
         self.assertEqual(damaged.returncode, 2)
         self.assertNotIn(sentinel, damaged.stdout + damaged.stderr)
         self.assertEqual(self.marker.read_text(), "1")
+
+    def test_adopted_zombie_allows_complete_capture(self):
+        self.first["argv"][-1] = ZOMBIE
+        self.register()
+        outcome = self.invoke()
+        record = self.record()
+        self.assertEqual(record["exit_code"], 0)
+        self.assertTrue(record["group_empty"])
+        self.assertEqual(record["status"], "exited")
+        self.assertEqual(record["capture_status"], "complete")
+        result = json.loads((self.folder / "c1.results.jsonl").read_bytes())
+        self.assertEqual((result["level"], result["event"]), ("build", "pass"))
+        self.assertTrue(self.later.exists())
+        self.assertEqual(self.batch()["status"], "finished")
+        self.assertEqual(outcome.returncode, 0, outcome)
+
+    def test_adopted_zombie_does_not_hide_detached_writer(self):
+        pid_file = self.work / "detached.pid"
+        self.first["argv"][-1] = ZOMBIE + """
+import signal
+from pathlib import Path
+reader, ready = os.pipe()
+if not os.fork():
+    os.setsid()
+    os.close(1)
+    os.close(2)
+    signal.alarm(30)
+    Path('detached.pid').write_text(str(os.getpid()))
+    os.write(ready, b'!')
+    signal.pause()
+os.close(ready)
+assert os.read(reader, 1) == b'!'
+"""
+        self.register()
+        outcome = self.invoke()
+        record = self.record()
+        self.assertEqual(record["exit_code"], 0)
+        self.assertEqual(record["status"], "residual")
+        self.assertEqual(record["capture_status"], "incomplete")
+        self.assertTrue(record["group_empty"])
+        self.assertFalse(Path(f"/proc/{int(pid_file.read_text())}").exists())
+        self.assertEqual(self.batch()["reason"], "residual")
+        self.assertFalse(self.later.exists())
+        self.assertEqual(outcome.returncode, 2, outcome)
 
     def test_timeout_signal_start_failure_and_writer_with_held_pipes(self):
         for i, (source, expected) in enumerate((

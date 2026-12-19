@@ -267,6 +267,21 @@ def adopted(pid):
     return [int(child) for child in children if int(child) != pid]
 
 
+def exit_status(pid, until):
+    # Keep the leader pinned for stop() and reap only exited adoptees.
+    children = adopted(pid)
+    if not children:
+        return "exited"
+    for child in children:
+        if INTERRUPTED or time.monotonic() >= until:
+            return None
+        reaped, status = os.waitpid(child, os.WNOHANG)
+        if not reaped or not (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
+            return "residual"
+    # More orphans may have arrived. Retry through the supervision checks.
+    return None
+
+
 def process_table():
     table = {}
     try:
@@ -423,7 +438,9 @@ def supervise(args, receipt, command, cwd, proc, release):
                 reason = "timed_out"
                 break
             if finished(proc.pid):
-                reason = "residual" if adopted(proc.pid) else "exited"
+                reason = exit_status(proc.pid, min(receipt.record["deadline"], time.monotonic() + POLL))
+                if reason is None:
+                    continue
                 break
             if not released:
                 release.write(b"!")
@@ -905,8 +922,11 @@ def watch(batch, receipt, proc, streams, output, cmd, cwd):
                 receipt.refresh()
             poll_at = time.monotonic() + POLL
         if finished(proc.pid):
-            if adopted(proc.pid):
-                return "residual"
+            status = exit_status(proc.pid, min(deadline, poll_at))
+            if status is None:
+                continue
+            if status == "residual":
+                return status
             if not streams:
                 return None
         pump(streams, output, min(deadline, poll_at) - time.monotonic())
