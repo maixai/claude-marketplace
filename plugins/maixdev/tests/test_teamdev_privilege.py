@@ -52,6 +52,97 @@ def uid(pid):
     raise AssertionError('missing effective UID')
 
 
+class PreflightGuideTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        plugin = Path(__file__).resolve().parents[1]
+        refs = plugin / 'skills/teamdev/references'
+        cls.agent = (plugin / 'agents/teamdev-test-runner.md').read_text().split('## 产出物写路径', 1)[1]
+        cls.handoff = (refs / 'coordination.md').read_text().split('### Runner 的交接边界', 1)[1].split('\n## ', 1)[0]
+        guide = (refs / 'runner.md').read_text()
+        cls.before, cls.reject = guide.split('## 预检拒绝', 1)
+        cls.reject, execute = cls.reject.split('## 前台执行', 1)
+        cls.execute = execute.split('### 特权批次的证据', 1)[0]
+        cls.root = cls.before.split('### 特权批次预检', 1)[1]
+
+    def require_terms(self, section, *terms):
+        for term in terms:
+            with self.subTest(term=term):
+                self.assertIn(term, section)
+
+    def test_registration_is_separate_from_limited_environment_probes(self):
+        for name, section in [('agent', self.agent), ('handoff', self.handoff), ('runner', self.before)]:
+            with self.subTest(document=name):
+                self.require_terms(section, '首次只读准备', '不运行命令', 'ACK', 'runtime.py pending',
+                                   '不用 Read、Grep、Glob', '其他方式查 `state.json`', '不调用 `apply`',
+                                   'v2 root', 'acked=true', 'frozen=false', '角色绑定', '批准引用', '业务启动前',
+                                   '普通账号', '宿主许可', '前台只读 Bash', '限本批对象', '固定参数',
+                                   '不能代替核实', '逐项限时', '本轮截止点', '权限等待', '不用 `progress`',
+                                   '`checkpoint` 续期', '冻结或超期')
+                self.assertNotIn('只调用原有前台入口', section)
+                self.assertNotIn('唯一 Bash 入口', section)
+                self.assertRegex(section, r'(禁止|不得)[^。]*执行交接脚本[^。]*试跑[^。]*绕过')
+        for section in (self.agent, self.root):
+            self.require_terms(section, 'EACCES', '不是绕过', '/usr/bin/sudo -n -l', '修改文件或权限')
+            self.assertRegex(section, r'禁止读取 `/etc/sudoers` 或测试账号 HOME 内容')
+
+    def test_identity_gate_precedes_other_probes_and_both_launch_decisions(self):
+        for name, section in [('agent', self.agent), ('handoff', self.handoff), ('runner', self.root)]:
+            with self.subTest(document=name):
+                registration, identity = section.split('仅核对时限和自身真实、有效 UID/GID', 1)
+                self.require_terms(registration, 'acked=true', 'frozen=false', '角色绑定', '批准引用', '与交接一致')
+                self.assertNotIn('授权和身份匹配', registration)
+                identity, checks = identity.split('四项非零并匹配登记后，才允许', 1)
+                self.require_terms(identity, '身份不明或不符交 Main', '不查其余对象、不启动、不拒批')
+                checks, decision = checks.split('`run-batch` 或 `reject-batch` 二选一前', 1)
+                self.assertIn('独立检查其余对象', checks)
+                self.assertRegex(decision, r'重新调用同一 `runtime.py pending`.*复核绑定、批摘要、授权、ACK、冻结和剩余时限'
+                                           r'.*再查同次启动的单调时钟')
+                self.assertRegex(decision, r'复核失败、冻结或超期、时间不足.*不调用两入口、不写报告')
+                self.require_terms(decision, '不是 ACK 补查', '不重复 ACK、不轮询', '不适用于批终态后的报告期')
+
+    def test_expiry_during_preflight_blocks_even_rejection(self):
+        first, checks = self.root.split('#### 账号、文件与现场', 1)
+        self.require_terms(first, 'pending.deadline', '单调时钟绝对秒数', '`pending` 不返回 `boot_id`',
+                           '/usr/bin/python3 -I -B -c', '/proc/sys/kernel/random/boot_id', 'time.monotonic()',
+                           '短上限', '操作余量', '较小值', '无法确认时立即停', 'id -ru', 'id -u', 'id -rg', 'id -g')
+        checks, refresh = checks.split('#### 执行或拒绝前复核', 1)
+        self.require_terms(checks, 'sha256sum', 'os.pidfd_open', '/usr/bin/sudo -n -l')
+        self.assertRegex(refresh, r'即使预检开始时未超期.*刚查到的 `pending.deadline`.*重新计算余量'
+                                  r'.*超期.*不调用两入口、不写报告、不续期')
+
+    def test_file_and_process_checks_are_scoped_and_fail_closed(self):
+        files = self.root.split('#### 账号、文件与现场', 1)[1].split('\n#### ', 1)[0]
+        self.require_terms(files, 'stat -c', 'ls -ld', 'ENOENT',
+                           '悬空链接', 'pgrep -U', 'pgrep -u', 'ps -U', '可见范围内无匹配', '其他值是错误')
+        gate, result = files.split('sha256sum', 1)
+        self.require_terms(gate, '明确获准读取', '普通文件', '规范绝对路径', '可信父目录', '无符号链接', '预期身份')
+        self.require_terms(result, 'SHA-256', '拒绝链接、设备和 FIFO', '漂移即停')
+
+    def test_self_probes_and_verified_outer_interpreter(self):
+        probes = self.root.split('#### 进程身份与解释器', 1)[1].split('\n#### ', 1)[0]
+        self.require_terms(probes, '/proc/self/status', '/proc/1/status', '跨 UID', 'stat',
+                           '/proc/thread-self/children', '样本不保证', '固定内层', '/usr/bin/python3 -I -B',
+                           'os.pidfd_open(os.getpid())', 'signal.pidfd_send_signal(fd, 0)', 'os.close(fd)',
+                           'prctl(36, 1, 0, 0, 0)', '无子进程', '禁止发送实际信号', 'PATH 默认',
+                           '启动前选用已验证的绝对路径', '报告中记录实际解释器')
+        self.assertRegex(self.execute, r"/usr/bin/python3 -I -B '[^']*/runner.py' run-batch ")
+
+    def test_policy_covers_dynamic_arguments_without_trial_execution(self):
+        policy = self.root.split('#### 非交互 sudo 策略', 1)[1]
+        self.require_terms(policy, '/usr/bin/sudo -n -l', '不执行任何提权命令', '目标 root',
+                           '/usr/bin/python3 -I -B', '规范绝对路径', 'run-root-batch', '批摘要',
+                           '设备号和 inode', '覆盖这两个动态尾参', '无冲突的 `(ALL : ALL) NOPASSWD: ALL`',
+                           '仅退出 0', '不相关的免密项', '仅覆盖固定参数均不足', '不能证明时按下节拒绝',
+                           '禁止预创建目录', '猜值', '试跑', '改策略', '不降级', '不重试', '不补发拒绝凭据')
+
+    def test_reject_and_run_are_mutually_exclusive(self):
+        self.assertNotIn('在任何命令', self.reject)
+        self.require_terms(self.reject, '未冻结且未超期', '业务命令', '普通账号前台二选一', '从未尝试启动',
+                           '调用一次 `reject-batch`', '不依赖 pidfd', '不提权', '不得把 `reject-batch`')
+        self.require_terms(self.execute, '仅在预检通过时', '调用一次 `run-batch`')
+
+
 class ShutdownTests(unittest.TestCase):
     def test_new_adoptee_absent_from_first_snapshot_is_not_mistaken_for_exit(self):
         runner = fixture.module('runner')
@@ -149,9 +240,11 @@ class PrivilegeTests(fixture.BatchFixture):
         runner = fixture.module('runner')
         with patch.object(runner.sys, 'argv', args[3:]), \
                 patch.object(runner.os, 'execv', side_effect=OSError('no sudo')) as launch:
-            with patch.object(runner.signal, 'pidfd_send_signal', None), self.assertRaises(ValueError):
-                runner.main()
-            launch.assert_not_called()
+            for module, name in ((runner.os, 'pidfd_open'), (runner.signal, 'pidfd_send_signal')):
+                with self.subTest(missing=name), patch.object(module, name, None, create=True):
+                    with self.assertRaisesRegex(ValueError, 'pidfd support required'):
+                        runner.main()
+                    launch.assert_not_called()
             with self.assertRaises(OSError):
                 runner.main()
             launch.assert_called_once()

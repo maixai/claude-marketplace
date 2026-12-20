@@ -1,6 +1,6 @@
 # 受控测试命令
 
-Main 负责登记、撤权和核对。`maixdev:teamdev-test-runner` 只执行本轮授权的前台批次、分析证据、写一份指定报告。执行器只写机器凭据和脱敏结果，不修改任务状态，不解除冻结，不代替宿主权限检查。以下默认适用于 `schema: 2`；旧任务见末节。
+Main 负责登记、撤权和核对。`maixdev:teamdev-test-runner` 核对登记、独立预检、前台执行本轮授权批次、分析证据并写一份指定报告。执行器只写机器凭据和脱敏结果，不修改任务状态，不解除冻结，不代替宿主权限检查。以下默认适用于 `schema: 2`；旧任务见末节。
 
 ## 运行前
 
@@ -8,22 +8,90 @@ Main 负责登记、撤权和核对。`maixdev:teamdev-test-runner` 只执行本
 2. `baseline`、`red`、`verify`、`final` 都按[运行状态协议](runtime.md)登记。每个批次只对应一个阶段、范围、输入版本和授权边界。优先合并兼容的原生调用，禁止 Shell 拼接、后台并行或未登记的调度脚本。纯浏览器交互不用本执行器；混合检查在同一报告引用真实交互证据。
 3. Main 在 `work` 请求中只授权 `verification/<请求编号>/<阶段>.md`，派发前用一次 `authorize-batch` 固定全部命令、检查项、预算、停止方式、副作用和清理边界。即使只有一条命令也不使用 `authorize-command`。每项固定 `id`、非空参数数组 `argv`、工作区内规范绝对目录 `cwd` 及目录身份、正有限秒数 `timeout`、`kind`、`capture` 和 `requires`。后者只引用前项，表示依赖项均正常退出且返回零，不代表业务放行。请求和命令编号均为 1–128 位英文字母、数字、下划线或连字符，以字母或数字开头；只有命令编号还允许点。
 4. 先核实宿主能跟踪的前台上限。`host_timeout` 不得超过该上限，且须覆盖 `batch_budget`、60 秒停止余量和已核实的启动与交付余量（至少 5 秒）。超限先拆批；单条放不下或上限未知则阻塞。停止方式须允许原执行器对核实的本轮私有进程组发送 `SIGKILL` 并等待回收。
-5. Main 按[交接协议](coordination.md)只派发一次，登记真实宿主任务 ID。Runner 只发一次 ACK，随后用 Bash 前台调用[只读查询](runtime.md#只读查询) `runtime.py pending` 核对登记。不得直接读取或搜索状态文件。区分 `pending.task_id`（宿主任务 ID）与顶层任务 ID。旧任务核对 `command`，不要求新任务字段。新任务核对计划与输入指纹、检查项和报告路径；纯浏览器请求核对 `interaction`，命令批次核对 `batch_sha256`、命令顺序、依赖、目录、超时、采集约定和预算。
+5. 首次只读准备不运行命令。正式轮次 Main 按[交接协议](coordination.md)只派发一次，登记真实宿主任务 ID。Runner 只发一次 ACK，随后用 Bash 前台调用[只读查询](runtime.md#只读查询) `runtime.py pending`。这是唯一的登记查询入口，不用 Read、Grep、Glob 或其他方式查 `state.json`，不调用 `apply`。区分 `pending.task_id`（宿主任务 ID）与顶层任务 ID。旧任务核对 `command`，不要求新任务字段。新任务核对计划与输入指纹、检查项和报告路径；纯浏览器请求核对 `interaction`，命令批次核对 `batch_sha256`、命令顺序、依赖、目录、超时、采集约定和预算。
 6. 查询结果不代替原交接材料或执行器校验。按获准清单预检实际参数、采集规则和清理条件，不从摘要猜测内容，不自行改命令或重算新摘要试跑。登记未确认时按交接协议处理，既不启动也不发布拒绝凭据。
 
 ### 特权批次预检
 
-需要以 root 启动命令或强制回收其他 UID 的后代时，先按[运行状态协议](runtime.md#可选的-root-批次授权)单独登记整批。Runner **仍以普通账号**调用下文的 `run-batch`，不在命令或执行器前自行添加 `sudo`。
+需要以 root 启动命令或强制回收其他 UID 的后代时，先按[运行状态协议](runtime.md#可选的-root-批次授权)单独登记整批。仅对本轮 v2 root 批次，业务启动前先确认 `acked=true`、`frozen=false`，角色绑定和 `pending.batch.privilege` 的 `mode=root`、批准引用 `approval_ref`、任务属主 `uid` 和登记的 `gid` 等字段与交接一致。无此字段即普通批，不从命令或系统权限推定授权。登记不符先交 Main 核清，不探测、不启动、不拒批。
 
-1. 核对交接与 `pending.batch.privilege`：`mode=root`、批准引用 `approval_ref`、任务属主 `uid` 和登记的 `gid` 必须与实际授权和当前普通账号一致。没有该字段就是普通批，不根据命令内容、环境变量或账号的 sudo 权限推定授权。登记缺失或有冲突时交 Main 核清。
-2. 确认整批均可用 root 执行，已审查插件、解释器、可执行文件、测试代码、依赖、工作目录和实际环境。明确涉及的 UID、可停止的进程树和外部副作用。核实宿主能跟踪前台 sudo 调用，现有策略允许非交互执行，普通账号能读取所需的 `/proc` 身份，系统支持 pidfd 和 subreaper。启动预算须包括提权和重复预检。不能安全启动时按下节拒绝，不用试跑验证权限。
-3. 预检通过后，插件核对登记、输入和证据目录身份，仅为已授权的特权批次调用 `/usr/bin/sudo -n -u root -- /usr/bin/python3 -I -B` 启动同一脚本的内部入口。执行器重新核对真实和有效 UID、sudo 来源 UID/GID、授权、批摘要和目录身份，再按原屏障放行。若 sudo 拒绝、环境不符或其他启动步骤失败，不降级、不重试、不补发拒绝凭据。不得直接调用内部入口。
+确认登记后，允许普通账号在宿主许可内用前台只读 Bash **仅核对时限和自身真实、有效 UID/GID**。以下模板限本批对象、固定参数，逐个替换为已核实并安全引用的单个参数。只用可信工具，逐项限时，不超过本轮截止点。异常或权限等待立即通知 Main，不用 `progress` 或 `checkpoint` 续期。冻结或超期立即停，不启动、不补拒、不写报告。
+
+#### 先核对时限与自身身份
+
+启动前的 `pending.deadline` 是同次 Linux 启动的单调时钟绝对秒数，不是剩余秒数或墙上时间。`pending` 不返回 `boot_id`；由 Main 交接非敏感的本次启动标识。用以下可信解释器以普通身份限时读取时钟，不提权、不执行业务。第一项须与交接一致，第二项是当前单调秒数。
+
+```bash
+/usr/bin/python3 -I -B -c 'import time; from pathlib import Path; print(Path("/proc/sys/kernel/random/boot_id").read_text().strip(), time.monotonic())'
+```
+
+剩余时间 = `pending.deadline` 减当前单调秒数。宿主前台每项超时取短上限与扣除操作余量后剩余时间的较小值，预留复核和调用时间。时间不足、启动标识不符或无法确认时立即停，交 Main，不调用两入口、不写报告。分别用 `id -ru`、`id -u`、`id -rg`、`id -g` 查自身真实和有效 UID/GID。身份不明或不符交 Main，不查其余对象、不启动、不拒批。
+
+#### 账号、文件与现场
+
+时限有效且四项非零并匹配登记后，才允许独立检查其余对象。Main 的观察不能代替核实。确认整批获准以 root 执行，审查插件、解释器、可执行文件、测试代码、依赖、工作目录和环境，明确涉及的 UID、可停止的进程树和外部副作用。宿主须能跟踪前台 sudo 调用；启动预算须包括提权和重复预检。
+
+Read 不支持 `/proc` 进程文件、受保护内容返回 `EACCES` 是预期边界，本身不等于预检失败。直接用下列普通身份的元数据、策略和 `/proc` 检查，不是绕过。禁止读取 `/etc/sudoers` 或测试账号 HOME 内容、执行交接脚本、试跑 sudo 或业务命令、修改文件或权限、换工具绕过宿主或 OS 的实际拒绝。
+
+- 用 `id -- '<测试账号>'` 对照批准的身份。用 `stat -c '%F %u:%g %a %d:%i %h' -- '<绝对路径>'` 或 `ls -ldn -- '<绝对路径>'` 只查 HOME 本身和暂存物的类型、属主与权限，不加尾斜杠，不跟随链接。预期不存在时，先核实父目录，再用 `stat` 不解引用地查末项；只有 `ENOENT` 表示缺失，拒绝访问、其他错误或悬空链接均不能算缺失。
+- 仅对本批明确获准读取的普通文件，核实规范绝对路径、可信父目录、各级无符号链接、单一硬链接、类型和预期身份后，才用 `sha256sum -- '<文件绝对路径>'` 比对批准的 SHA-256。拒绝链接、设备和 FIFO；不确定或漂移即停，不扩大读取范围。
+- 按测试账号的数字 UID 分别用 `pgrep -U '<UID>'` 和 `pgrep -u '<UID>'` 查真实、有效 UID，必要时用 `ps -U '<UID>' -u '<UID>' -o pid,ppid,ruid,euid,stat` 核对。`pgrep` 返回 0 有匹配，1 仅表示可见范围内无匹配，其他值是错误。可见性受限或不明不能证明无残留；有冲突不自行清理。
+
+#### 进程身份与解释器
+
+以普通账号用可信的绝对路径解释器执行以下固定探针。先检查自身及获准的跨 UID 样本（示例为 PID 1，须核实其 UID 不同），只取 `/proc/self/status`、`/proc/1/status` 和相应 `stat` 的身份字段。确认 PID 可枚举、UID 符合预期、父 PID、进程组、会话和启动时刻可解析，启动标识非空且回收所需的 `/proc/thread-self/children` 可读、探针无子进程（所有布尔值均为 `True`）。样本不保证未来进程可见，执行器仍须逐个核实。
+
+```bash
+/usr/bin/python3 -I -B -c '
+import os
+from pathlib import Path
+proc = Path("/proc")
+entries = os.listdir(proc)
+for name in ("self", "1"):
+    p = proc / name
+    uid = next(s.split()[1:3] for s in (p / "status").read_bytes().splitlines() if s.startswith(b"Uid:"))
+    raw = (p / "stat").read_bytes()
+    pid = raw.split(None, 1)[0].decode()
+    fields = raw.rsplit(b")", 1)[1].split()
+    print(pid, pid in entries, *map(int, uid), *map(int, fields[1:4]), int(fields[19]))
+print(bool((proc / "sys/kernel/random/boot_id").read_bytes().strip()), (proc / "thread-self/children").read_bytes().split() == [])'
+```
+
+外层 `run-batch` 在调用 sudo **之前**就检查 pidfd。对可信外层候选和固定内层 `/usr/bin/python3` 分别以普通账号运行以下独立、短命、无子进程的探针（同一路径只需一次）。只对自身打开 pidfd 并以信号 0 检查，关闭后只在探针自身设置 subreaper；禁止发送实际信号或控制其他进程。
+
+```bash
+/usr/bin/python3 -I -B -c '
+import ctypes, os, signal, sys
+print(sys.executable, sys.version.split()[0])
+fd = os.pidfd_open(os.getpid())
+try:
+    signal.pidfd_send_signal(fd, 0)
+finally:
+    os.close(fd)
+if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
+    sys.exit("subreaper unavailable")
+print("pidfd and subreaper available")'
+```
+
+要求探针正常退出且结果符合预期。若 PATH 默认 `python3` 不支持，启动前选用已验证的绝对路径（如[前台执行](#前台执行)示例的 `/usr/bin/python3`），不能先调用执行器试错，也不能替换固定内层。在获准报告中记录实际解释器路径、版本和各项精简结果，不粘贴完整策略或进程信息。
+
+#### 非交互 sudo 策略
+
+普通账号只用 `/usr/bin/sudo -n -l` 列策略，不执行任何提权命令。核对当前账号、主机、目标 root 及完整命令：固定 `/usr/bin/python3 -I -B`、本版 `runner.py` 的规范绝对路径、`run-root-batch`、任务绝对路径、请求编号、角色代次、批摘要，以及执行器运行时追加的证据目录设备号和 inode。必须能证明现有免密范围覆盖这两个动态尾参。
+
+无冲突的 `(ALL : ALL) NOPASSWD: ALL` 可满足策略这一项。仅退出 0、不相关的免密项或仅覆盖固定参数均不足。不能证明时按下节拒绝，禁止预创建目录、猜值、试跑或改策略。
+
+#### 执行或拒绝前复核
+
+v2 root 批次在 `run-batch` 或 `reject-batch` 二选一前，重新调用同一 `runtime.py pending`，复核绑定、批摘要、授权、ACK、冻结和剩余时限，再查同次启动的单调时钟。这不是 ACK 补查，不重复 ACK、不轮询。即使预检开始时未超期，也必须用刚查到的 `pending.deadline` 重新计算余量。复核失败、冻结或超期、时间不足交 Main，不调用两入口、不写报告、不续期。启动前的 `pending.deadline` 不适用于批终态后的报告期。
+
+预检通过后，Runner 仍以普通账号调用 `run-batch`，不得自行加 `sudo` 或直接调用内部入口。仅插件核对登记、输入和证据目录身份后用 `/usr/bin/sudo -n -u root -- /usr/bin/python3 -I -B` 启动同一脚本的内部入口。执行器重新核对真实和有效 UID、sudo 来源 UID/GID、授权、批摘要和目录身份，再按原屏障放行。若 sudo 拒绝、环境不符或其他启动步骤失败，不降级、不重试、不补发拒绝凭据。
 
 这套协议约束已有的系统权限，不隔离能篡改插件、状态和证据的同账号进程。不要为普通账号可改写的脚本或通用解释器配置免密提权规则。`sudo` 可改变环境和命令搜索路径，特权批应使用核实过的绝对路径；不可假定普通账号的环境会保留。参见 [sudo 手册](https://www.sudo.ws/docs/man/sudo.man/)。
 
 ## 预检拒绝（仅 v2 命令批次）
 
-ACK 已登记后，Runner 独立核对整批的执行与清理条件，包括夹具和后代。**在任何命令、同批浏览器交互和报告写入之前**，只选一条路径：条件满足则按下节执行；明确不能安全启动且从未尝试启动，才按以下模板登记拒绝。
+ACK 已登记后，Runner 独立核对整批的执行与清理条件，包括夹具和后代。登记仍有效、未冻结且未超期时，**在任何业务命令、同批浏览器交互和报告写入之前**，以普通账号前台二选一：条件满足则按下节执行；明确不能安全启动且从未尝试启动，才按以下模板调用一次 `reject-batch`。拒绝入口不依赖 pidfd，不提权。
 
 ```bash
 python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' reject-batch '<任务绝对路径>' '<请求编号>' '<角色代次>' '<批摘要>'
@@ -35,10 +103,10 @@ python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' reject-batch '<�
 
 ## 前台执行
 
-以下是 Bash 参数模板。将每个占位符替换为已核实并正确引用的单个参数，代次为正整数。仅在预检通过时，Runner 对整个批次调用一次 `run-batch`。命令只从登记读取，不追加命令文本、参数或目录。
+以下是 Bash 参数模板。将每个占位符替换为已核实并正确引用的单个参数，代次为正整数。仅在预检通过时，Runner 对整个批次调用一次 `run-batch`。特权批次使用预检通过的外层解释器绝对路径，普通批次仍可用原 `python3`。命令只从登记读取，不追加命令文本、参数或目录。
 
 ```bash
-python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' run-batch '<任务绝对路径>' '<请求编号>' '<角色代次>' '<批摘要>'
+/usr/bin/python3 -I -B '<插件绝对路径>/scripts/teamdev/runner.py' run-batch '<任务绝对路径>' '<请求编号>' '<角色代次>' '<批摘要>'
 ```
 
 - 执行器在 `verification/<请求编号>/` 排他发布 `.batch.json`。每个成员先由 `pending` 变为 `claimed`，再建立 `<命令编号>.json` 的 `starting` 凭据、独立会话与进程组。保存 `running` 凭据并重新核准状态后才释放启动屏障。`running` 不证明命令已启动。认领和释放时有限等待根锁，持续冲突不放行。Monitor 正常换代的短暂空窗本身不是撤权信号。

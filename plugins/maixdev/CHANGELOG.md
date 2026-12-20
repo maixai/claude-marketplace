@@ -1,5 +1,10 @@
 # MaixDev 更新日志
 
+## 0.5.8（未发布）
+
+- 修复 teamdev Runner 对 v2 root 批次预检权限的误判。确认登记和授权后，Runner 可用普通账号独立执行限时、前台、只读的 Bash 检查，无需读取 sudoers 或测试账号 HOME 内容。
+- 补充 sudo 免密范围、现场残留、文件身份及 `/proc`、pidfd 和 subreaper 的核验方法。启动前选用已验证的外层 Python 绝对路径，在报告中记录实际解释器和检查结果。执行器、普通批次及旧任务协议不变。
+
 ## 0.5.7（未发布）
 
 - teamdev 的 v2 命令批次支持由 Main 显式登记 root 执行。Runner 仍以普通账号预检和调用 `run-batch`；仅已授权的执行器使用现有非交互 sudo 权限，负责跨 UID 停止和回收。
