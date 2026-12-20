@@ -1241,6 +1241,27 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.s['retries'][rt.RUNNER]['U1']['rebuilds'], 1)
         self.assertEqual(self.s['recoveries'][rt.RUNNER]['request_id'], 'run')
 
+    @unittest.skipUnless(os.getuid(), 'requires a non-root task owner')
+    def test_privilege_is_explicit_and_owner_is_not_supplied_by_the_request(self):
+        self.setup_v2()
+        self.register_v2()
+        approval = dict(mode='root', approval_ref='review#fixture')
+        for invalid in (None, True, 'root', {}, dict(mode='root'), dict(approval, approval_ref=' '),
+                        dict(approval, mode='other'), dict(approval, uid=0), dict(approval, gid=os.getgid())):
+            with self.subTest(invalid=invalid):
+                self.refuse('authorize-batch', **self.auth, privilege=invalid)
+        for extra in ({}, {'privilege': approval}):
+            nested = dict(self.commands[0], argv=['/usr/bin/sudo', '-n', 'local-entry'])
+            self.refuse('authorize-batch', **dict(self.auth, commands=[nested, self.commands[1]]), **extra)
+        self.auth['privilege'] = approval
+        self.dispatch_v2(write_report=False)
+        spec = self.s['pending']['run']['batch']
+        expected = dict(approval, uid=os.getuid(), gid=os.getgid())
+        self.assertEqual(spec['privilege'], expected)
+        self.assertEqual(self.query_pending('run')['pending']['batch']['privilege'], expected)
+        self.assertEqual(self.sha(spec), self.msg['batch_sha256'])
+        self.assertNotEqual(self.sha({k: v for k, v in spec.items() if k != 'privilege'}), self.msg['batch_sha256'])
+
     def test_atomic_batch_contract_and_raw_bytes(self):
         self.setup_v2()
         self.register_v2()

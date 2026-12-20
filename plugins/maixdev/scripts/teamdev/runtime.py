@@ -186,6 +186,11 @@ def read_state(task):
     batch = {'batch', 'stopped_batch', 'batch_sha256', 'interaction', 'supplements'}
     for q in s['pending'].values():
         check(not (legacy if s['schema'] == 2 else batch).intersection(q), 'mixed request versions')
+        for key in ('batch', 'stopped_batch'):
+            if key in q and 'privilege' in q[key]:
+                check(q[key]['task_dir'] == str(task) and digest(q[key]) == q['batch_sha256'],
+                      'privileged batch binding changed')
+                batch_privilege(q[key])
     check(s['task_identity'] == identity(task) and s['workspace_identity'] == identity(directory(s['workspace'])),
           'task or workspace identity changed')
     return s
@@ -313,7 +318,12 @@ def track(p, folder=False):
     return value
 
 
-def artifact(p, read=False):
+def evidence_metadata(info, privilege, mode):
+    check((info.st_uid, info.st_gid) == (privilege['uid'], privilege['gid'])
+          and stat.S_IMODE(info.st_mode) == mode, 'unsafe privileged evidence metadata')
+
+
+def artifact(p, read=False, privilege=None):
     """Bind exact bytes and file identity; never hold the ownership lock while hashing."""
     expected = track(p)
     if expected is None:
@@ -323,6 +333,8 @@ def artifact(p, read=False):
         info = os.fstat(fd)
         check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and marker(info) == expected,
               'artifact identity changed')
+        if privilege:
+            evidence_metadata(info, privilege, 0o600)
         h = hashlib.sha256()
         raw = stream.read() if read else None
         if read:
@@ -1043,8 +1055,28 @@ def assign_checks(s, q, ids, interaction=False):
     q['checks'] = ids
 
 
+def batch_privilege(spec):
+    if 'privilege' not in spec:
+        return None
+    privilege = spec['privilege']
+    fields(privilege, ('mode', 'approval_ref', 'uid', 'gid'))
+    check(privilege['mode'] == 'root' and text(privilege['approval_ref'])
+          and all(type(privilege[k]) is int and 0 < privilege[k] < 2**32 - 1 for k in ('uid', 'gid')),
+          'invalid batch privilege')
+    task = directory(spec['task_dir'])
+    track(task, True)
+    check(task.lstat().st_uid == privilege['uid'], 'task owner changed')
+    return privilege
+
+
 def authorize_batch(s, q, a):
-    fields(a, COMMON | {'request_id', 'checks', 'commands', 'batch_budget', 'host_timeout', 'stop_method', 'effects_ref'})
+    optional = {'privilege'} & a.keys()
+    fields(a, COMMON | optional | {'request_id', 'checks', 'commands', 'batch_budget', 'host_timeout',
+                                   'stop_method', 'effects_ref'})
+    if optional:
+        fields(a['privilege'], ('mode', 'approval_ref'))
+        uid, gid = os.getuid(), os.getgid()
+        check(uid == os.geteuid() and gid == os.getegid(), 'unexpected caller credentials')
     check(q['role'] == RUNNER and q['mode'] == 'work' and q['dispatched'] is None
           and 'batch' not in q and 'interaction' not in q, 'batch cannot be authorized')
     budget, host = positive(a['batch_budget']), positive(a['host_timeout'])
@@ -1062,7 +1094,8 @@ def authorize_batch(s, q, a):
         cid = segment(c['id'])
         check(cid not in assigned and unique(c['requires'], empty=True) <= assigned, 'invalid command order')
         assigned.add(cid)
-        check(isinstance(c['argv'], list) and c['argv'] and all(text(x) for x in c['argv']), 'invalid argv')
+        check(isinstance(c['argv'], list) and c['argv'] and all(text(x) for x in c['argv'])
+              and Path(c['argv'][0]).name != 'sudo', 'invalid argv or nested sudo')
         check(c['cwd'] in s['plan']['dirs'] and positive(c['timeout']), 'invalid command location or timeout')
         items = [item for item in s['plan']['checks'] if item['command'] == cid]
         check(items and all(item['id'] in q['checks'] and item['kind'] == c['kind'] for item in items),
@@ -1078,6 +1111,9 @@ def authorize_batch(s, q, a):
                 generation=q['generation'], boot_id=s['boot_id'], checks=q['checks'], commands=commands,
                 batch_budget=budget, host_timeout=host, stop_method=text(a['stop_method']),
                 effects_ref=text(a['effects_ref']), report=q['report'])
+    if optional:
+        spec['privilege'] = dict(a['privilege'], uid=uid, gid=gid)
+        batch_privilege(spec)
     q.update(batch=spec, batch_sha256=digest(spec))
 
 
@@ -1154,6 +1190,30 @@ MEMBER_KEYS = set('executor child deadline status cancel_requested exit_code gro
 TERMINAL = {'exited', 'cancelled', 'revoked', 'timed_out', 'residual'}
 
 
+def evidence_directory(folder, spec):
+    privilege = batch_privilege(spec)
+    expected = track(folder, True)
+    if expected and privilege:
+        fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            check(marker(info) == expected, 'evidence directory changed')
+            evidence_metadata(info, privilege, 0o700)
+        finally:
+            os.close(fd)
+    return expected, privilege
+
+
+def evidence_file(p, read, privilege):
+    return artifact(p, read, privilege) if privilege else artifact(p, read)
+
+
+def execution_ids(privilege, rejected=False):
+    if not privilege:
+        return {}
+    return dict(executor_euid=privilege['uid'] if rejected else 0, evidence_uid=privilege['uid'])
+
+
 def inventory(folder, spec, manual=False):
     """Account for absent names too. Unexpected entries can never prove non-execution."""
     names = {'.batch.json', Path(spec['report']).name}
@@ -1162,11 +1222,13 @@ def inventory(folder, spec, manual=False):
         receipts.add(cmd['id'] + '.json')
         names.add(cmd['id'] + '.results.jsonl')
     names.update(receipts)
-    actual = {p.name for p in folder.iterdir()} if track(folder, True) else set()
+    expected, privilege = evidence_directory(folder, spec)
+    actual = {p.name for p in folder.iterdir()} if expected else set()
     check(manual or actual <= names, 'unresolved batch files')
     files, records = {}, {}
     for name in names | actual:
-        files[name], raw = artifact(folder / name, name in receipts)
+        machine = name in names and name != Path(spec['report']).name
+        files[name], raw = evidence_file(folder / name, name in receipts, privilege if machine else None)
         if raw is not None:
             try:
                 obj = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields)
@@ -1174,6 +1236,9 @@ def inventory(folder, spec, manual=False):
                 check(manual, 'damaged execution receipt')
                 continue
             check(isinstance(obj, dict), 'invalid execution receipt')
+            rejected = name == '.batch.json' and obj.get('reason') == 'preflight_rejected'
+            ids = {k: obj[k] for k in ('executor_euid', 'evidence_uid') if k in obj}
+            check(digest(ids) == digest(execution_ids(privilege, rejected)), 'invalid execution credentials')
             records[name] = obj
     return files, records
 
@@ -1210,6 +1275,7 @@ def receipt_keys(q, cmd=None, ordinal=None):
     spec = q.get('batch') or q['stopped_batch']
     expected = dict(version=2, task=spec['task_dir'], request_id=spec['request_id'], generation=spec['generation'],
                     boot_id=spec['boot_id'], batch_sha256=q['batch_sha256'])
+    expected.update(execution_ids(batch_privilege(spec)))
     if cmd:
         expected.update(command_id=cmd['id'], command_sha256=digest(cmd), ordinal=ordinal,
                         format=cmd['capture']['format'])
@@ -1218,6 +1284,8 @@ def receipt_keys(q, cmd=None, ordinal=None):
 
 def validate_record(record, expected, keys, absent):
     fields(record, keys | expected.keys())
+    if 'evidence_uid' in expected and keys == BATCH_KEYS and record['reason'] == 'preflight_rejected':
+        expected = dict(expected, executor_euid=expected['evidence_uid'])
     check(all(type(record[k]) is type(v) and record[k] == v for k, v in expected.items())
           and type(record['cancel_requested']) is bool, 'execution identity mismatch')
     process(record['executor'], absent)
@@ -1569,13 +1637,15 @@ def batch_progress(q, a, now, evidence):
               and i >= q.get('ordinal', 1), 'obsolete execution checkpoint')
         cmd = spec['commands'][i - 1]
         check(cmd['id'] == a['command_id'], 'wrong member')
-        batch = json.loads(artifact(folder / '.batch.json', True)[1], object_pairs_hook=unique_fields)
+        _, privilege = evidence_directory(folder, spec)
+        batch = json.loads(evidence_file(folder / '.batch.json', True, privilege)[1], object_pairs_hook=unique_fields)
         hard = batch_header(q, batch, now, False)
         check(batch['status'] == 'running' and not batch['cancel_requested'] and batch['finished_at'] is None
               and batch['reason'] is None and all(m['status'] in ({'exited', 'not_run'} if j < i else
               {'claimed'} if j == i else {'pending'}) for j, m in enumerate(batch['members'], 1)),
               'expected an active claim')
-        r = json.loads(artifact(folder / (cmd['id'] + '.json'), True)[1], object_pairs_hook=unique_fields)
+        r = json.loads(evidence_file(folder / (cmd['id'] + '.json'), True, privilege)[1],
+                       object_pairs_hook=unique_fields)
         validate_record(r, receipt_keys(q, cmd, i), MEMBER_KEYS, False)
         limit = positive(r['deadline'])
         check(r['status'] == 'running' and r['executor'] == batch['executor'] and not r['cancel_requested']
@@ -1957,6 +2027,8 @@ def pending(a):
         b = q['batch']
         view['batch'] = dict(batch_budget=positive(b['batch_budget']), host_timeout=positive(b['host_timeout']),
                              commands=[pending_command(c, batch=True) for c in b['commands']])
+        if 'privilege' in b:
+            view['batch']['privilege'] = b['privilege']
     if 'command' in q:
         view['command'] = pending_command(q['command'])
     return dict(result, pending=view)
@@ -1964,6 +2036,7 @@ def pending(a):
 
 def apply(a):
     action = text(a['action'])
+    check('privilege' not in a or action == 'authorize-batch', 'unexpected privilege request')
     if action == 'candidates':
         base = path(a['base_dir'], True)
         check(base.parts[-2:] == ('maixdev', 'teamdev'), 'expected the confirmed teamdev documentation root')

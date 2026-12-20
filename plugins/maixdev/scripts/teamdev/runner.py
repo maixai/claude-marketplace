@@ -88,14 +88,20 @@ def marker(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
 
 
+def evidence_metadata(info, privilege, mode):
+    require(stat.S_IMODE(info.st_mode) == mode, "unsafe evidence permissions")
+    if privilege:
+        require((info.st_uid, info.st_gid) == (privilege["uid"], privilege["gid"]), "wrong evidence owner")
+
+
 @contextmanager
-def regular(parent, name, private=False):
+def regular(parent, name, private=False, privilege=None):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe record")
         if private:
-            require(stat.S_IMODE(info.st_mode) == 0o600, "unsafe record permissions")
+            evidence_metadata(info, privilege, 0o600)
         yield stream
         if private:
             require(marker(info) == at(parent, name), "record replaced during read")
@@ -105,8 +111,8 @@ def at(parent, name):
     return marker(os.stat(name, dir_fd=parent, follow_symlinks=False))
 
 
-def read_json(parent, name, private=False):
-    with regular(parent, name, private) as stream:
+def read_json(parent, name, private=False, privilege=None):
+    with regular(parent, name, private, privilege) as stream:
         raw = stream.read()
         obj = json.loads(raw, object_pairs_hook=unique)
         require(isinstance(obj, dict), "invalid record")
@@ -171,8 +177,38 @@ def scan_identity(pid):
                 start_ticks=int(fields[19]), state=fields[0])
 
 
+def prepare_evidence(parent, name, fd, privilege):
+    # This descriptor must still pin our unique O_EXCL temporary file. Never
+    # transfer ownership by path or change an existing receipt in place.
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+            and marker(info) == at(parent, name), "temporary evidence changed")
+    evidence_metadata(info, None, 0o600)
+    if os.geteuid() == 0:
+        os.fchown(fd, privilege["uid"], privilege["gid"])
+    evidence_metadata(os.fstat(fd), privilege, 0o600)
+
+
+def published_evidence(parent, name, stream, privilege, checksum, deadline=math.inf):
+    # A link or rename changes ctime. Take a fresh marker from the original
+    # descriptor, not from a possibly substituted destination.
+    fd = stream.fileno()
+    info = os.fstat(fd)
+    evidence_metadata(info, privilege, 0o600)
+    require(info.st_nlink == 1 and marker(info) == at(parent, name), "published evidence replaced")
+    stream.seek(0)
+    actual = hashlib.sha256()
+    for data in iter(lambda: stream.read(131072), b""):
+        require(time.monotonic() < deadline, "evidence verification timed out")
+        actual.update(data)
+    require(actual.digest() == checksum and marker(info) == marker(os.fstat(fd)) == at(parent, name),
+            "published evidence changed")
+    return marker(info)
+
+
 class Receipt:
-    def __init__(self, args, fd):
+    def __init__(self, args, fd, privilege=None):
+        self.privilege = privilege
         self.folder = args.task + "/verification/" + args.request
         self.fd = fd
         self.name = args.command + ".json"
@@ -192,11 +228,18 @@ class Receipt:
                 require(time.monotonic() < until, "receipt lock unavailable")
                 time.sleep(0.01)
         try:
-            with directory(self.folder) as current:
-                require(os.path.sameopenfile(self.fd, current), "receipt directory changed")
+            self.check_folder()
             yield
         finally:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
+
+    def check_folder(self):
+        with directory(self.folder) as current:
+            require(os.path.sameopenfile(self.fd, current), "receipt directory changed")
+            if self.privilege:
+                evidence_metadata(os.fstat(current), self.privilege, 0o700)
+                with directory(self.key["task"]) as task:
+                    require(os.fstat(task).st_uid == self.privilege["uid"], "task owner changed")
 
     def save(self, **changes):
         initial = self.record is None
@@ -204,29 +247,39 @@ class Receipt:
             self.refresh()
         record = dict(self.record or self.key, **changes)
         temp = ".runner-" + secrets.token_hex(16)
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.fd)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(encode(record))
+        fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.fd)
+        with os.fdopen(fd, "w+b") as stream:
+            try:
+                raw = encode(record)
+                stream.write(raw)
                 stream.flush()
+                if self.privilege:
+                    prepare_evidence(self.fd, temp, fd, self.privilege)
                 os.fsync(fd)
-            if initial:
-                # Publishing by link fails even for a dangling pre-existing symlink.
-                os.link(temp, self.name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
-            else:
-                os.replace(temp, self.name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
-                temp = None
-        finally:
-            if temp is not None:
-                os.unlink(temp, dir_fd=self.fd)
-        os.fsync(self.fd)
+                if self.privilege:
+                    self.check_folder()
+                    require(marker(os.fstat(fd)) == at(self.fd, temp), "temporary receipt replaced")
+                    require(initial or self.stamp == at(self.fd, self.name), "receipt changed before publication")
+                if initial:
+                    # Publishing by link fails even for a dangling pre-existing symlink.
+                    os.link(temp, self.name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                else:
+                    os.replace(temp, self.name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                    temp = None
+            finally:
+                if temp is not None and marker(os.fstat(fd)) == at(self.fd, temp):
+                    os.unlink(temp, dir_fd=self.fd)
+            os.fsync(self.fd)
+            if self.privilege:
+                self.stamp = published_evidence(self.fd, self.name, stream, self.privilege, hashlib.sha256(raw).digest())
+                self.check_folder()
+            elif self.key["version"] == 2:
+                self.stamp = at(self.fd, self.name)
         self.record = record
-        if self.key["version"] == 2:
-            self.stamp = at(self.fd, self.name)
 
     def refresh(self):
         private = self.key["version"] == 2
-        actual = read_json(self.fd, self.name, private)
+        actual = read_json(self.fd, self.name, private, self.privilege)
         expected = self.record.copy()
         if actual.get("cancel_requested") is True and (not private or self.name == ".batch.json"):
             expected["cancel_requested"] = True
@@ -318,7 +371,7 @@ def descendants(roots, table):
     return found
 
 
-def signal_verified(info):
+def signal_verified(info, pidfd_only=False):
     pid = int(info["pid"])
     try:
         current = identity(pid)
@@ -334,10 +387,12 @@ def signal_verified(info):
             except (FileNotFoundError, ProcessLookupError):
                 return
             current = identity(pid)
-            if current["start_ticks"] != info["start_ticks"]:
+            if current["start_ticks"] != info["start_ticks"] or (
+                    pidfd_only and any(current[k] != info[k] for k in ("ppid", "pgid", "sid"))):
                 return
             signal.pidfd_send_signal(fd, signal.SIGKILL)
         else:
+            require(not pidfd_only, "pidfd support required")
             os.kill(pid, signal.SIGKILL)
     except (FileNotFoundError, ProcessLookupError):
         pass
@@ -346,41 +401,56 @@ def signal_verified(info):
             os.close(fd)
 
 
-def terminate(pid, until=None):
+def terminate(pid, until=None, pidfd_only=False):
     # Reap the whole descendant tree, including children that created a new
     # process group or session. The executor is a subreaper, so orphaned
     # descendants remain visible as direct children until reaped.
     if until is None:
         until = time.monotonic() + STOP_LIMIT
+    dead = (b"Z", b"X", b"x")
     while True:
         table = process_table()
         roots = [pid, *adopted(pid)]
+        if pidfd_only:
+            roots = [root for root in roots if root in table and table[root]["ppid"] == os.getpid()]
         members = descendants(roots, table)
-        live = [info for info in members.values() if info["state"] not in (b"Z", b"X", b"x")]
+        live = [info for info in members.values() if info["state"] not in dead]
         leader_live = not finished(pid)
         if not live and not leader_live:
-            return
-        for info in live:
-            signal_verified(info)
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            # Leader exit may transfer children after either earlier snapshot.
+            # Keep the leader pinned until every current adoptee is accounted for.
+            if not pidfd_only or all(child in table and table[child]["ppid"] == os.getpid()
+                                     and table[child]["state"] in dead for child in adopted(pid)):
+                return
+        else:
+            for info in live:
+                signal_verified(info, pidfd_only)
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         if time.monotonic() >= until:
             raise ValueError("descendant cleanup timed out")
         time.sleep(0.01)
 
 
-def stop(receipt, pid, until=None):
+def confirm_group(record, pid, *, allow_reparent=False):
     # Only the original supervisor may signal its still-pinned, private session.
+    child = identity(pid)
+    executor = identity(os.getpid())
+    if allow_reparent:
+        # Loss of the supervisor's parent must not strand a released root command.
+        executor = dict(executor, ppid=record["executor"]["ppid"])
+    require(record["boot_id"] == BOOT.read_text().strip()
+            and record["executor"] == executor and record["child"] == child
+            and child["ppid"] == os.getpid() and child["pgid"] == child["sid"] == pid,
+            "unconfirmed group ownership")
+
+
+def stop(receipt, pid, until=None):
     with receipt.lock():
         receipt.refresh()
-        record = receipt.record
-        child = identity(pid)
-        require(record["boot_id"] == BOOT.read_text().strip()
-                and record["executor"] == identity(os.getpid()) and record["child"] == child
-                and child["ppid"] == os.getpid() and child["pgid"] == child["sid"] == pid,
-                "unconfirmed group ownership")
+        confirm_group(receipt.record, pid)
         terminate(pid, until)
 
 
@@ -529,6 +599,26 @@ def load_results():
     return module
 
 
+def check_privilege(args, spec, task):
+    owner = os.fstat(task).st_uid
+    internal = args.action == "run-root-batch"
+    if "privilege" not in spec:
+        require(not internal and (os.geteuid() != 0 or owner == 0), "missing root authorization")
+        return
+    privilege = spec["privilege"]
+    require(isinstance(privilege, dict) and set(privilege) == {"mode", "approval_ref", "uid", "gid"}
+            and privilege["mode"] == "root" and text(privilege["approval_ref"])
+            and all(ord(c) >= 32 for c in privilege["approval_ref"])
+            and all(type(privilege[k]) is int and 0 < privilege[k] < 2**32 - 1 for k in ("uid", "gid"))
+            and privilege["uid"] == owner, "invalid root authorization")
+    if internal:
+        require(os.getuid() == os.geteuid() == 0 and os.environ.get("SUDO_UID") == str(owner)
+                and os.environ.get("SUDO_GID") == str(privilege["gid"]), "unconfirmed sudo identity")
+    else:
+        require(os.getuid() == os.geteuid() == owner and os.getgid() == os.getegid() == privilege["gid"],
+                "wrong batch caller")
+
+
 def registration(args):
     # Read and hash potentially large records BEFORE taking the shared root lock.
     with directory(args.task + "/.runtime") as runtime:
@@ -541,7 +631,8 @@ def registration(args):
     q = state["history" if history else "pending"][args.request]
     frozen = bool(q.get("frozen"))
     spec = q["stopped_batch" if frozen else "batch"]
-    require(set(spec) == SPEC_FIELDS and type(spec["version"]) is int and spec["version"] == 2
+    require(set(spec) in (SPEC_FIELDS, SPEC_FIELDS | {"privilege"})
+            and type(spec["version"]) is int and spec["version"] == 2
             and digest(spec) == args.command == q["batch_sha256"]
             and not ({"command", "stopped_command", "interaction", "batch" if frozen else "stopped_batch"} & q.keys())
             and q["role"] == ROLE and q["mode"] == "work" and q["acked"] is True
@@ -559,6 +650,7 @@ def registration(args):
             and list(q["files"]) == [spec["report"]], "invalid batch binding")
     with directory(args.task) as task:
         check_dir(task, state["task_identity"])
+        check_privilege(args, spec, task)
     if args.action == "results":
         return state, spec, stamp
     require((args.action == "cancel-batch") == frozen
@@ -605,7 +697,7 @@ def validate_commands(spec, state, results):
         require(set(command) == {"id", "argv", "cwd", "timeout", "requires", "kind", "capture"}
                 and re.fullmatch(SEGMENT, cid) and cid not in commands
                 and command["kind"] in ("test", "build") and positive(command["timeout"])
-                and isinstance(argv, list) and argv and all(text(arg) for arg in argv)
+                and isinstance(argv, list) and argv and all(text(arg) for arg in argv) and Path(argv[0]).name != "sudo"
                 and isinstance(deps, list) and len(deps) == len(set(deps)) and all(dep in commands for dep in deps)
                 and Path(state["workspace"]) in (cwd, *cwd.parents), "invalid command")
         with directory(command["cwd"]) as fd:
@@ -643,8 +735,12 @@ def inputs(files, hash_content=False):
 
 
 def batch_key(args, spec):
-    return dict(version=2, task=args.task, request_id=args.request, generation=args.generation,
-                boot_id=spec["boot_id"], batch_sha256=args.command)
+    key = dict(version=2, task=args.task, request_id=args.request, generation=args.generation,
+               boot_id=spec["boot_id"], batch_sha256=args.command)
+    if "privilege" in spec:
+        uid = spec["privilege"]["uid"]
+        key.update(executor_euid=uid if args.action == "reject-batch" else 0, evidence_uid=uid)
+    return key
 
 
 def member_key(key, cmd, ordinal):
@@ -654,7 +750,7 @@ def member_key(key, cmd, ordinal):
 
 class Batch(Receipt):
     def __init__(self, args, fd, state, spec, stamp):
-        super().__init__(args, fd)
+        super().__init__(args, fd, spec.get("privilege"))
         self.args, self.state, self.spec, self.state_stamp = args, state, spec, stamp
         self.name = ".batch.json"
         self.key = batch_key(args, spec)
@@ -669,6 +765,8 @@ class Batch(Receipt):
     def check_entries(self, *active):
         # Directory entries include dangling links. Conflicts require manual
         # reconciliation, not a synthetic not_run certificate for the tail.
+        if self.privilege:
+            self.check_folder()
         require(stat.S_IMODE(os.fstat(self.fd).st_mode) == 0o700
                 and set(os.listdir(self.fd)) == {self.name, *self.published, *active}, "unexpected evidence")
 
@@ -709,6 +807,8 @@ class Batch(Receipt):
                     while True:
                         self.check_state(runtime)
                         if commit is None:
+                            if self.privilege:
+                                self.check_prefix()
                             with directory(self.state["data_root"]) as root:
                                 ownership(self.state, root)
                             if cmd:
@@ -736,7 +836,7 @@ class Batch(Receipt):
                 return "revoked"
         return None
 
-    def start(self, reject=False):
+    def start(self, reject=False, preflight=False):
         self.files = self.state["plan"]["files"]
         self.input_stamps = inputs(self.files, True)
 
@@ -746,6 +846,12 @@ class Batch(Receipt):
             require(not os.listdir(self.fd) and not q.get("progress")
                     and not {"ordinal", "terminal_sha256", "report_started", "exit"}.intersection(q),
                     "existing evidence")
+            if self.privilege:
+                self.check_folder()
+                if preflight:
+                    # The ordinary caller checks readiness but never claims a root run.
+                    return
+                require(os.geteuid() == self.key["executor_euid"], "wrong executor identity")
             started = time.monotonic()
             reason = "preflight_rejected" if reject else None
             members = [dict(id=c["id"], status="not_run" if reject else "pending", receipt_sha256=None, reason=reason)
@@ -755,7 +861,8 @@ class Batch(Receipt):
                       members=members, finished_at=started if reject else None, reason=reason)
 
         require(self.guard(math.inf, publish) is None, "batch not authorized")
-        self.deadline = self.record["batch_hard_deadline"]
+        if not preflight:
+            self.deadline = self.record["batch_hard_deadline"]
 
     def stop_window(self, deadline):
         # Recovery, drain and publication share one allowance, including a
@@ -802,7 +909,7 @@ class Batch(Receipt):
                 if skip:
                     skipped.append(cid)
                     continue
-                receipt = Receipt(self.args, self.fd)
+                receipt = Receipt(self.args, self.fd, self.privilege)
                 receipt.key = member_key(self.key, cmd, ordinal)
                 receipt.name = cid + ".json"
                 deadline = min(self.deadline, started + cmd["timeout"])
@@ -887,12 +994,21 @@ class Output:
         with self.batch.lock():
             parent = self.batch.fd
             require(marker(info) == at(parent, self.temp), "result replaced")
+            if self.batch.privilege:
+                prepare_evidence(parent, self.temp, fd, self.batch.privilege)
+                os.fsync(fd)
+                require(marker(os.fstat(fd)) == at(parent, self.temp), "result replaced")
             if time.monotonic() >= deadline:
                 raise TimeoutError("result publication timed out")
             os.link(self.temp, self.name, src_dir_fd=parent, dst_dir_fd=parent)
             os.unlink(self.temp, dir_fd=parent)
-            self.batch.published[self.name] = at(parent, self.name)
+            if not self.batch.privilege:
+                self.batch.published[self.name] = at(parent, self.name)
             os.fsync(parent)
+        if self.batch.privilege:
+            stamp = published_evidence(parent, self.name, self.stream, self.batch.privilege, actual.digest(), deadline)
+            self.batch.check_folder()
+            self.batch.published[self.name] = stamp
         return actual.hexdigest()
 
 
@@ -932,11 +1048,18 @@ def watch(batch, receipt, proc, streams, output, cmd, cwd):
         pump(streams, output, min(deadline, poll_at) - time.monotonic())
 
 
-def stop_member(batch, receipt, proc, streams, released):
+def stop_member(batch, receipt, proc, streams, released, pinned):
     stop_by = batch.stop_window(receipt.record["deadline"])
+    until = stop_by - (60 - STOP_LIMIT)
     if released and proc.returncode is None:
-        stop(receipt, proc.pid, stop_by - (60 - STOP_LIMIT))
-    reap(proc, stop_by - (60 - STOP_LIMIT))
+        if batch.privilege:
+            # A damaged directory or receipt cannot veto shutdown. Only the
+            # in-memory gate identities and our unreaped child authorize it.
+            confirm_group(pinned, proc.pid, allow_reparent=True)
+            terminate(proc.pid, until, pidfd_only=True)
+        else:
+            stop(receipt, proc.pid, until)
+    reap(proc, until)
     # A failed parser cannot be reused; discard the bounded tail after shutdown.
     while streams and time.monotonic() < batch.stop_by - 1:
         pump(streams, None, POLL)
@@ -964,6 +1087,7 @@ def run_member(batch, receipt, cmd, cwd, results, checks):
             os.close(write_error)
         streams = {proc.stdout: "stdout", proc.stderr: "stderr"}
         released = False
+        pinned = None
         try:
             for stream in streams:
                 stack.enter_context(stream)
@@ -972,12 +1096,18 @@ def run_member(batch, receipt, cmd, cwd, results, checks):
                 child = identity(proc.pid)
                 require(child["pgid"] == child["sid"] == proc.pid and child["ppid"] == os.getpid(),
                         "missing private session")
+                if batch.privilege:
+                    pinned = dict(boot_id=batch.args.boot_id, executor=identity(os.getpid()), child=child.copy())
+                    require(pinned["executor"] == batch.record["executor"], "executor changed")
                 receipt.save(status="running", child=child)
 
             def release_gate():
                 nonlocal released
                 receipt.refresh()
                 batch.check_entries(receipt.name, output.temp)
+                if batch.privilege:
+                    confirm_group(pinned, proc.pid)
+                    require_pidfd(proc.pid)
                 require(not finished(proc.pid) and time.monotonic() < deadline, "gate expired")
                 released = pipe.write(b"!") == 1
                 require(released, "gate closed")
@@ -998,7 +1128,7 @@ def run_member(batch, receipt, cmd, cwd, results, checks):
                 reason = "timed_out"
                 released = False
         if reason:
-            stop_member(batch, receipt, proc, streams, released)
+            stop_member(batch, receipt, proc, streams, released, pinned)
         status = reason or "exited"
         if status == "incomplete":
             status = "exited" if proc.returncode >= 0 else "revoked"
@@ -1037,14 +1167,22 @@ def run_member(batch, receipt, cmd, cwd, results, checks):
 
 
 def read_batch(batch):
-    record = read_json(batch.fd, batch.name, True)
-    require(set(record) == BATCH_FIELDS and all(encode(record[k]) == encode(v) for k, v in batch.key.items())
+    record = read_json(batch.fd, batch.name, True, batch.privilege)
+    key = batch.key
+    if batch.privilege and record["reason"] == "preflight_rejected":
+        key = dict(key, executor_euid=batch.privilege["uid"])
+    require(set(record) == BATCH_FIELDS | key.keys()
+            and all(encode(record[k]) == encode(v) for k, v in key.items())
             and record["status"] in ("running", "stopped", "finished")
             and type(record["cancel_requested"]) is bool and positive(record["started_at"])
             and record["batch_hard_deadline"] == record["started_at"] + batch.spec["batch_budget"]
             and all(set(m) == {"id", "status", "receipt_sha256", "reason"} for m in record["members"])
             and [m["id"] for m in record["members"]] == [cmd["id"] for cmd in batch.spec["commands"]],
             "batch receipt mismatch")
+    executor = record["executor"]
+    require(set(executor) == {"pid", "ppid", "pgid", "sid", "start_ticks"}
+            and all(type(v) is int and v >= 0 for v in executor.values()) and executor["pid"] and executor["start_ticks"],
+            "invalid execution identity")
     return record
 
 
@@ -1058,7 +1196,12 @@ def cancel_batch(batch):
         batch.record = read_batch(batch)
         executor = batch.record["executor"]
         require(batch.record["status"] == "running" and batch.record["finished_at"] is None
-                and encode(executor) == encode(identity(executor["pid"])), "inactive batch")
+                and batch.record["reason"] is None and encode(executor) == encode(identity(executor["pid"])),
+                "inactive batch")
+        if batch.privilege:
+            status = Path(f"/proc/{executor['pid']}/status").read_bytes().splitlines()
+            require(any(row.startswith(b"Uid:") and row.split()[1:3] == [b"0", b"0"] for row in status),
+                    "unexpected executor credentials")
         if not batch.record["cancel_requested"]:
             batch.save(cancel_requested=True)
     print("cancellation requested; exit not confirmed")
@@ -1073,7 +1216,8 @@ def page(batch, cid, offset, count):
         cmd = batch.spec["commands"][ordinal - 1]
         member = record["members"][ordinal - 1]
         key = member_key(batch.key, cmd, ordinal)
-        receipt = read_json(batch.fd, cid + ".json", True)
+        require(record["reason"] != "preflight_rejected", "rejected batch has no results")
+        receipt = read_json(batch.fd, cid + ".json", True, batch.privilege)
         rid = batch.args.request
         q = batch.state["pending"].get(rid) or batch.state["history"][rid]
         if rid in batch.state["history"] or "exit" in q:
@@ -1082,16 +1226,16 @@ def page(batch, cid, offset, count):
                     and evidence[cid + ".results.jsonl"] == receipt["result_sha256"], "history mismatch")
         if "terminal_sha256" in q:
             require(q["terminal_sha256"] == digest(record), "terminal batch changed")
-        require(set(receipt) == MEMBER_FIELDS and digest(receipt) == member["receipt_sha256"]
+        require(set(receipt) == MEMBER_FIELDS | key.keys() and digest(receipt) == member["receipt_sha256"]
                 and all(encode(receipt[k]) == encode(v) for k, v in key.items())
                 and receipt["status"] == member["status"] and receipt["group_empty"] is True
-                and receipt["executor"] == record["executor"], "result receipt mismatch")
+                and encode(receipt["executor"]) == encode(record["executor"]), "result receipt mismatch")
     # Never hold the execution lock over a potentially large scan. No bytes
     # reach the caller until the entire immutable file has been authenticated.
     rows, total = [], 0
     remaining = cmd["capture"]["limits"]["output_bytes"]
     checksum = hashlib.sha256()
-    with regular(batch.fd, cid + ".results.jsonl", True) as stream:
+    with regular(batch.fd, cid + ".results.jsonl", True, batch.privilege) as stream:
         require(os.fstat(stream.fileno()).st_size <= remaining, "result limit exceeded")
         for raw in stream:
             remaining -= len(raw)
@@ -1102,21 +1246,40 @@ def page(batch, cid, offset, count):
             if offset <= total < offset + count:
                 rows.append(row)
             total += 1
+    if batch.privilege:
+        batch.check_folder()
     require(checksum.hexdigest() == receipt["result_sha256"], "result digest mismatch")
     print(json.dumps(dict(records=rows, next_offset=offset + count if total > offset + count else None),
                      allow_nan=False))
     return 0
 
 
+def require_pidfd(pid):
+    require(callable(getattr(os, "pidfd_open", None)) and callable(getattr(signal, "pidfd_send_signal", None)),
+            "pidfd support required")
+    fd = os.pidfd_open(pid)
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    finally:
+        os.close(fd)
+
+
 def batch_cli(args):
     require("." not in args.request and re.fullmatch(r"[0-9a-f]{64}", args.command), "invalid batch identity")
+    internal = args.action == "run-root-batch"
+    if internal:
+        require(os.getuid() == os.geteuid() == 0, "root executor required")
     state, spec, stamp = registration(args)
-    claim = args.action in ("run-batch", "reject-batch")
-    if claim:
+    create = args.action in ("run-batch", "reject-batch")
+    if create or internal:
         results = load_results()
         checks = validate_commands(spec, state, results)
-    with directory(args.task + "/verification/" + args.request, claim) as fd:
-        require(stat.S_IMODE(os.fstat(fd).st_mode) == 0o700, "unsafe evidence directory")
+    with directory(args.task + "/verification/" + args.request, create) as fd:
+        info = os.fstat(fd)
+        evidence_metadata(info, spec.get("privilege"), 0o700)
+        binding = [str(info.st_dev), str(info.st_ino)]
+        if internal:
+            require(args.page == binding, "evidence directory changed during elevation")
         batch = Batch(args, fd, state, spec, stamp)
         if args.action == "results":
             cid, offset, count = args.page
@@ -1128,6 +1291,14 @@ def batch_cli(args):
             print(json.dumps(dict(reason=batch.record["reason"], batch_sha256=args.command,
                                   receipt_sha256=digest(batch.record), path=f"verification/{args.request}/.batch.json")))
             return 0
+        if batch.privilege:
+            require_pidfd(os.getpid())
+            if not internal:
+                batch.start(preflight=True)
+                os.execv("/usr/bin/sudo", ["/usr/bin/sudo", "-n", "-u", "root", "--", "/usr/bin/python3", "-I", "-B",
+                                           str(Path(__file__).resolve(strict=True)), "run-root-batch", args.task,
+                                           args.request, str(args.generation), args.command, *binding])
+                raise ValueError("sudo did not replace executor")
         require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "cannot supervise descendants")
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -1137,7 +1308,8 @@ def batch_cli(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "cancel", "run-batch", "reject-batch", "cancel-batch", "results"))
+    parser.add_argument("action", choices=("run", "cancel", "run-batch", "run-root-batch", "reject-batch",
+                                           "cancel-batch", "results"))
     parser.add_argument("task")
     parser.add_argument("request")
     parser.add_argument("generation", type=int)
@@ -1145,7 +1317,7 @@ def main():
     parser.add_argument("page", nargs="*")
     args = parser.parse_args()
     require(args.generation > 0 and all(re.fullmatch(SEGMENT, value) for value in (args.request, args.command))
-            and len(args.page) == (3 if args.action == "results" else 0), "invalid identifier or page")
+            and len(args.page) == {"results": 3, "run-root-batch": 2}.get(args.action, 0), "invalid identifier or page")
     args.boot_id = BOOT.read_text().strip()
     require(args.boot_id, "missing boot identity")
     if args.action not in ("run", "cancel"):

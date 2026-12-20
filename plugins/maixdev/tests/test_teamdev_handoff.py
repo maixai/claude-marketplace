@@ -254,7 +254,7 @@ sys.exit(int(expected != actual))
                 dict(base, id='compile', kind='build', capture=build, argv=python + [
                     '-c', "compile(open('stock').read(), 'stock', 'exec')"])]
 
-    def dispatch(self, phase, commands=None):
+    def dispatch(self, phase, commands=None, **authorization):
         rid = phase + '-1'
         self.identity['input_id'] = phase + '-v1'
         self.folder = self.task / 'verification' / rid
@@ -263,7 +263,7 @@ sys.exit(int(expected != actual))
                    input_id=self.identity['input_id'], files=[str(self.report)])
         self.apply('authorize-batch', request_id=rid, checks=[c['id'] for c in self.state['plan']['checks']],
                    commands=commands or self.commands(phase), batch_budget=20, host_timeout=120,
-                   stop_method='cancel-batch', effects_ref='temporary workspace')
+                   stop_method='cancel-batch', effects_ref='temporary workspace', **authorization)
         self.apply('dispatched', request_id=rid)
         self.apply('launched', request_id=rid, task_id='host-' + rid)
         self.batch_hash = self.state['pending'][rid]['batch_sha256']

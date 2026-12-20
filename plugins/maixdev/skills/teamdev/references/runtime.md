@@ -138,6 +138,18 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 4. `checkpoint` 传 `command_id, ordinal, seconds`（序号从 1 起）；核对当前认领项、运行凭据和批次硬期限，换项重新登记。批终态后可直接结案，或用 `progress` 转入报告期，诊断截止为终态后 600 秒，仅凭新增实证再续一次，最晚终态后 1200 秒；首次通知已过期就立即诊断，不能以 `grace` 延长。纯交互仍按普通请求计时。
 5. 向前推进的 `phase` 另传 `batch_refs`，例如 `[{"request_id":"B1","report_sha256":"替换为原始字节摘要","check_ids":["AC1","AC2"],"decision_ref":"decisions/v1#B1"}]`。每项恰有一个当前入口下的有效来源。`red → verify` 另传 `counterexample_ref`。`final → code-review → summary` 两次传同一组引用，每次复核终版。全局返工显式给出责任 `unit`。
 
+### 可选的 root 批次授权
+
+仅在用户已批准整批命令、依赖和副作用以 root 执行后，由普通账号的 Main 在 `authorize-batch` 中增加以下字段。示例仅为附加字段，`approval_ref` 必须替换为真实且不含敏感内容的批准引用。
+
+```json
+{"privilege":{"mode":"root","approval_ref":"decisions/test-environment#root-batch"}}
+```
+
+- 只能传这两个键。不得传 `null`、指定 UID/GID、给单个成员加权限或在派发后补授权。只需部分命令使用 root 时，先拆批。`argv` 登记实际命令，不以 `sudo` 启动成员。
+- 登记程序核对调用者和任务属主，自动在 `batch.privilege` 中写入普通账号的 `uid`、`gid`。四个字段一起进入 `batch_sha256`，由原有 ACK 和后续消息绑定。`runtime.py pending` 在 `pending.batch.privilege` 原样返回四个字段。没有该字段即没有特权授权，普通批次不补默认值，不改变原摘要。
+- 授权不授予系统权限。执行前按[特权批次预检](runner.md#特权批次预检)确认现有授权、身份和环境。`freeze` 保留原 `stopped_batch`，不能用另一个身份重新启动。核验检查点、退出清单与历史时，除原有校验外还要核对特权凭据的 `executor_euid`、`evidence_uid` 及机器文件实际属主和权限。预检拒绝不是 root 执行记录。
+
 ### v2 返工与补验
 
 启用逐项进度时，先核实依赖和额外影响，按[失效规则](validation.md)回退对应阶段，`evidence` 说明原因和范围。`develop` 已提交 T2 但尚未进 `verify` 时，重做实现用同阶段 `phase=develop` 和 `reopen_ref`，不直接重派。确认失效项已从 `progress.completed` 移入 `progress.invalidated`，相应复选框已恢复为 `[ ]`。保留仍有效的独立单元，完成返工后跳过这些单元。计划外影响未查清时不推进；需要重规划时按原审批路径重新交接新清单，保留旧版依据。
