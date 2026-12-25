@@ -95,6 +95,24 @@ progress = importlib.util.module_from_spec(_progress_spec)
 _progress_spec.loader.exec_module(progress)
 
 
+def helper(name):
+    spec = importlib.util.spec_from_file_location(
+        'teamdev_' + name, path(str(Path(__file__).resolve().with_name(name + '.py'))))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+authority = helper('authority')
+
+
+def policy(fn, *args):
+    try:
+        return fn(*args)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise Invalid(str(exc) if isinstance(exc, ValueError) else 'invalid ordinary authority') from exc
+
+
 def directory(raw):
     p = path(raw, True)
     check(p.is_dir(), 'missing directory')
@@ -173,19 +191,42 @@ def registered(root, s):
 def read_state(task):
     s = load(task / '.runtime' / 'state.json')
     checksum = s.pop('checksum')
-    check(type(s['schema']) is int and s['schema'] in (1, 2) and checksum == digest(s)
+    check(type(s['schema']) is int and s['schema'] in (1, 2, 3) and checksum == digest(s)
           and s['task_dir'] == str(task) and s['phase'] in set(NEXT) | END, 'unknown or damaged control record')
     if 'progress' in s:
         p = s['progress']
-        check(s['schema'] == 2 and type(p['version']) is int and p['version'] == 1
+        check(s['schema'] in (2, 3) and type(p['version']) is int and p['version'] == 1
               and type(p['revision']) is int and 0 <= p['revision'] <= s['revision']
               and isinstance(p['completed'], dict) and isinstance(p['units'], list)
               and (s['phase'] not in {'baseline', 'test', 'red', 'develop', 'verify', 'final', 'code-review', 'summary'}
                    or p['units'] and s['plan_handed_off']), 'invalid task progress record')
+    v3 = s['schema'] == 3
+    check(('authority' in s) == v3 and (not v3 or 'progress' in s and
+          {'monitor_serial', 'monitor_candidate', 'monitor_hold', 'retiring'} <= s.keys()), 'mixed control versions')
     legacy = {'command', 'stopped_command'}
     batch = {'batch', 'stopped_batch', 'batch_sha256', 'interaction', 'supplements'}
-    for q in s['pending'].values():
-        check(not (legacy if s['schema'] == 2 else batch).intersection(q), 'mixed request versions')
+    for rid, q in (*s['pending'].items(), *s['history'].items()):
+        if v3:
+            check(type(q['deadline_epoch']) is int and type(q['alert_level']) is int and 0 <= q['alert_level'] <= 3,
+                  'invalid monitor epoch')
+        else:
+            check(not {'grant', 'ack_revision', 'deadline_epoch', 'execution_task_id'}.intersection(q),
+                  'mixed runner protocols')
+        for key in ('batch', 'stopped_batch'):
+            if key in q:
+                spec = q[key]
+                check(type(spec['version']) is int and spec['version'] == s['schema'] and
+                      ('grant' in spec) == ('purpose' in spec) == v3
+                      and all(('exec_profile' in c) == v3 for c in spec['commands']), 'mixed batch versions')
+                if v3:
+                    check('privilege' not in spec and spec['grant']['launcher'] == 'runner'
+                          and spec['purpose'] == q['purpose'] in ('formal', 'diagnostic')
+                          and spec['request_id'] == spec['grant']['request_id'] == rid
+                          and s['authority']['reservations'][rid]['grant'] == digest(spec['grant'])
+                          and digest(spec) == q['batch_sha256'], 'damaged ordinary authorization')
+        if rid not in s['pending']:
+            continue
+        check(not (legacy if s['schema'] in (2, 3) else batch).intersection(q), 'mixed request versions')
         for key in ('batch', 'stopped_batch'):
             if key in q and 'privilege' in q[key]:
                 check(q[key]['task_dir'] == str(task) and digest(q[key]) == q['batch_sha256'],
@@ -261,7 +302,7 @@ def permitted(s, role, rid, raw):
         name = project_file(s, p)
         check(role in {AUTHOR, DEV}, 'project file not owned by this role')
         if role == DEV:
-            if s['schema'] == 2 and s['unit'] in s['exemptions']:
+            if s['schema'] in (2, 3) and s['unit'] in s['exemptions']:
                 check(raw in s['exemptions'][s['unit']]['files'], 'outside approved documentation scope')
             check(raw not in s['protected'] and not TEST.search(name), 'protected test asset')
             check(s['frozen_tests'], 'missing frozen test evidence')
@@ -276,7 +317,7 @@ def permitted(s, role, rid, raw):
               and not (rel == 'summary.md' and 'F04' in s.get('progress', {}).get('completed', {})),
               'not a Main document')
         return
-    if role == RUNNER and s['schema'] == 2:
+    if role == RUNNER and s['schema'] in (2, 3):
         check(rel == f"verification/{rid}/{s['phase']}.md", 'expected the exact phase report')
         return
     if role in REVIEWS:
@@ -393,7 +434,10 @@ def enter_plan(s, a, new):
     plan = a['plan']
     fields(plan, ('input_id', 'files', 'dirs', 'checks', 'conditions'))
     text(plan['input_id'])
-    text(plan['conditions'])
+    if s['schema'] == 3:
+        policy(authority.validate_plan, s, plan, new)
+    else:
+        text(plan['conditions'])
     files = unique(plan['files'])
     for raw in files:
         project_file(s, path(raw))
@@ -441,7 +485,7 @@ def context(s):
 def sources(s):
     expected = context(s)
     return {rid: q for rid, q in s['history'].items() if q['role'] == RUNNER and q['mode'] == 'work'
-            and q['outcome'] in {'complete', 'blocked', 'need-info'}
+            and q.get('purpose', 'formal') == 'formal' and q['outcome'] in {'complete', 'blocked', 'need-info'}
             and all(q.get(k) == v for k, v in expected.items())}
 
 
@@ -452,6 +496,9 @@ def check_history(s, rid, q):
     if 'batch' in q:
         check(inventory(report.parent, q['batch'])[0] == prior['inventory'], 'batch evidence changed')
         check(digest(q['batch']) == q['batch_sha256'], 'batch changed')
+        if s['schema'] == 3:
+            check(q['purpose'] == 'formal' and prior['controls'] == terminal_controls(s, rid, q, prior['inventory']),
+                  'execution witnesses changed')
     return set(prior['usable'])
 
 
@@ -529,7 +576,7 @@ def unresolved(s, rework=False):
     check(not s['pending'], 'unresolved requests')
     check(not s['route_checks'], 'unresolved route checks')
     if rework:
-        check(s['schema'] == 2 and set(s['recoveries']) == {RUNNER}, 'expected a single runner recovery')
+        check(s['schema'] in (2, 3) and set(s['recoveries']) == {RUNNER}, 'expected a single runner recovery')
     else:
         check(not s['recoveries'], 'unresolved role recovery')
 
@@ -560,7 +607,82 @@ def summary_hash(s):
     return fingerprint
 
 
-def check_decisions(s, entering=None):
+def drift(s):
+    p = s['progress']
+    delivered = progress.deliveries(p)
+    actual = stamp(s, list(delivered))['files'] if delivered else {}
+    changed = {raw: dict(owner=owner, before=expected, after=actual[raw])
+               for raw, (owner, expected) in delivered.items() if actual[raw] != expected}
+    targets = {u: 2 for raw, item in changed.items() for u in [item['owner'], *p['owners'].get(raw, [])]
+               if u + '-T2' in p['completed']}
+    for record in p['completed'].values():
+        if changed.keys() & set(record.get('business', [])):
+            targets[record['unit']] = 2
+    return changed, progress.closure(p, targets)
+
+
+def advance_unit(s, a):
+    p = s['progress']
+    target = progress.next_unit(p)
+    check(target and segment(a['unit']) == target, 'expected first unfinished unit')
+    t1, t2, _ = progress.tasks(target)
+    done = p['completed']
+    phase_name = 'test' if t1 not in done else 'develop' if t2 not in done else 'verify'
+    check(a['phase'] == phase_name, 'resume from first invalidated decision')
+    s.update(phase=phase_name, unit=target, scope='unit', main_files={}, phase_revision=None, plan=None)
+    p['entry_revision'] = s['revision'] + 1
+    if target not in s['units']:
+        s['units'].append(target)
+    if phase_name == 'test':
+        s['frozen_tests'] = None
+        s['pre_red_tests'] = stamp(s, s['protected']) if target in s['exemptions'] else None
+    else:
+        check(s['frozen_tests'] == frozen_assets(s), 'global freeze changed')
+        frozen = done[t1]['frozen_tests']['files']
+        check(all(s['frozen_tests']['files'].get(k) == v for k, v in frozen.items() if v is not None),
+              'retained tests changed; reopen from T1')
+        if phase_name == 'develop':
+            p['develop_inputs'] = stamp(s, list(p['rework_inputs'][target]))
+        else:
+            enter_plan(s, a, phase_name)
+    check_decisions(s)
+    event = dict(phase=phase_name, approval=s['approval'], unit=target, evidence=text(a['evidence']))
+    if s['plan']:
+        event.update(plan=s['plan'], phase_revision=s['phase_revision'], scope=s['scope'])
+    s['events'].append(event)
+
+
+def reopen_units(s, a):
+    unresolved(s)
+    p = s['progress']
+    check(s['phase'] in ('verify', 'final') and s['approval'] and text(a['reopen_ref']) and text(a['evidence'])
+          and not s['monitor_hold'] and not s['monitor_candidate'] and not s['retiring']
+          and s['authority']['scope'] == authority.scope(s), 'unsafe rework entry')
+    check_decisions(s, reopening=True)
+    changed, required = drift(s)
+    check(digest(a['drift']) == digest(changed) and (not changed or text(a['audit'])), 'unreviewed drift')
+    if s['plan']:
+        current_files = stamp(s, list(s['plan']['files']))['files']
+        check(all(current_files[k] == v or k in changed for k, v in s['plan']['files'].items())
+              and plan_dirs(s, s['plan']['dirs']) == s['plan']['dirs'], 'unattributed input drift')
+    targets = a['targets']
+    check(isinstance(targets, dict) and targets and all(type(v) is int and v in (1, 2, 3) for v in targets.values())
+          and targets == progress.closure(p, targets) and all(targets.get(k, 4) <= v for k, v in required.items()),
+          'missing rework target, dependency or earlier invalidation')
+    for unit, level in targets.items():
+        t1, t2, t3 = progress.tasks(unit)
+        check(level == 1 or t1 in p['completed'] and (level == 2 or t2 in p['completed']), 'cannot skip work')
+        if t2 in p['completed']:
+            p.setdefault('rework_inputs', {})[unit] = list(p['completed'][t2]['inputs']['files'])
+    for raw, item in changed.items():
+        p.setdefault('repairs', {}).setdefault(item['owner'], {})[raw] = item['after']
+    progress.invalidate(s, a, targets=targets)
+    check(p['revision'] == s['revision'] + 1, 'no completed work invalidated')
+    p['invalidated'][-1].update(targets=targets, drift=changed, reopen_ref=a['reopen_ref'], audit=a.get('audit'))
+    advance_unit(s, a)
+
+
+def check_decisions(s, entering=None, reopening=False):
     """Recheck sealed originals, but not pre-change inputs against later development."""
     p = s['progress']
     done = p['completed']
@@ -576,6 +698,8 @@ def check_decisions(s, entering=None):
             check_history(s, rid, s['history'][rid])
     if s['frozen_tests']:
         check(stamp(s, s['protected']) == s['frozen_tests'], 'frozen tests changed')
+    if reopening:
+        return
     if s['unit']:
         t1, t2, t3 = progress.tasks(s['unit'])
         if t2 in done:
@@ -586,10 +710,7 @@ def check_decisions(s, entering=None):
     if (entering or s['phase']) in {'final', 'code-review', 'summary'}:
         # A later unit can legitimately supersede a shared source file. Never
         # compare a pre-change RED manifest to the final implementation.
-        delivered = {}
-        for record in sorted(done.values(), key=lambda r: r['revision']):
-            for raw in record.get('business', []):
-                delivered[raw] = record['inputs']['files'][raw]
+        delivered = {raw: value for raw, (_, value) in progress.deliveries(p).items()}
         if delivered:
             check(stamp(s, list(delivered))['files'] == delivered, 'accepted business files changed; reopen the unit')
     if 'F01' in done:
@@ -651,6 +772,12 @@ def task_complete(s, a):
                 inputs.extend(business)
                 extra.add('request_id')
         record['inputs'] = stamp(s, inputs)
+        repairs = p.get('repairs', {}).get(unit)
+        if repairs:
+            check(phase == 'develop' and decision == 'pass' and repairs.keys() <= set(record['business'])
+                  and all(record['inputs']['files'][raw] != old for raw, old in repairs.items()),
+                  'drift requires changed developer delivery')
+            del p['repairs'][unit]
     else:
         check(decision == 'pass', 'explicit final approval required')
         if item == 'F02':
@@ -898,14 +1025,37 @@ def phase(s, a):
         previous = s['phase_revision']
     check(new in NEXT[old] or new in {'requirements', 'design'}
           or ('progress' in s and old == new == 'develop')
-          or (s['schema'] == 2 and new == old and old in VERIFICATION)
-          or (s['schema'] == 2 and old == 'plan' and new == 'test' and s['baseline_taken']),
+          or (s['schema'] in (2, 3) and new == old and old in VERIFICATION)
+          or (s['schema'] in (2, 3) and old == 'plan' and new == 'test' and s['baseline_taken']),
           'invalid phase transition')
     evidence = text(a['evidence'])
+    if s['schema'] == 3:
+        check(not s['monitor_hold'] and not s['monitor_candidate'] and not s['retiring'], 'unresolved monitor')
+        if old in ('verify', 'final') and new not in ('requirements', 'design'):
+            check(not drift(s)[0], 'use audited multi-unit rework for delivery drift')
+            if new == 'test' and old == 'verify' and a['unit'] != s['unit']:
+                check(a['unit'] + '-T1' not in s['progress']['completed'], 'resume retained work via next-unit')
+        if old == 'plan' and new in {'baseline', 'test'}:
+            p = s['progress']
+            coverage = a['coverage']
+            keys = {'baseline', 'final'} | {u['id'] + ':' + k for u in p['units'] for k in ('red', 'verify')}
+            check(set(coverage) == keys and all(set(v) == {'checks', 'groups', 'actions'} for v in coverage.values()),
+                  'expected complete per-phase coverage')
+            approved = s['authority'].setdefault('approved_coverage', {})
+            check(approved.setdefault(digest(s['approval']), digest(coverage)) == digest(coverage),
+                  'changed actions require a new approval')
+            s['authority']['mandatory'] = coverage
+            s['authority']['scope'] = authority.scope(s)
+            s['authority'].setdefault('scope_versions', {})[s['authority']['scope']] = dict(
+                approval=s['approval'], plan_sha256=p['plan_sha256'], mandatory=coverage)
+            p['owners'] = a.get('owners', {})
+            for raw, owners in p['owners'].items():
+                project_file(s, path(raw))
+                check(unique(owners) <= {u['id'] for u in p['units']}, 'unknown shared file owner')
     check(new in WORK or not s['monitor'], 'stop monitoring before a human gate or summary')
     if 'progress' in s:
         progress_phase(s, a, old, new)
-    if s['schema'] == 2:
+    if s['schema'] in (2, 3):
         phase_v2(s, a, old, new)
     if new in {'requirements', 'design'}:
         s.update(approval=None, frozen_tests=None, unit=None)
@@ -927,7 +1077,7 @@ def phase(s, a):
             s['recoveries'][RUNNER].update(request_id=rid, phase_revision=s['phase_revision'])
         else:
             del s['recoveries'][RUNNER]
-    if s['schema'] == 2:
+    if s['schema'] in (2, 3):
         event.update({k: a[k] for k in ('reopen_ref', 'counterexample_ref', 'not_applicable', 'batch_refs',
                                         'exemptions') if k in a})
         if old == 'plan' and new == 'test':
@@ -940,7 +1090,7 @@ def phase(s, a):
 
 def live(s, now):
     m = s['monitor']
-    check(m and m.get('ready') and now < m['expires'], 'no current ready monitor')
+    check(not s.get('monitor_hold') and m and m.get('ready') and now < m['expires'], 'no current ready monitor')
 
 
 def monitor(s, a, now):
@@ -975,12 +1125,120 @@ def monitor(s, a, now):
         raise Invalid('unknown monitor action')
 
 
+def retire_monitors(s):
+    for key in ('monitor', 'monitor_candidate'):
+        if s[key]:
+            s['retiring'].append(s[key])
+            s[key] = None
+
+
+def monitor_v3(s, a, now):
+    action, m, candidate = a['action'], s['monitor'], s['monitor_candidate']
+    generation = a.get('monitor_generation')
+    pending = list(s['pending'].values())
+    if action == 'monitor-reset':
+        check(not candidate and not s['retiring'], 'unresolved monitor handover')
+        monitor(s, a, now)
+        return
+    if action == 'monitor-start':
+        check(s['phase'] in WORK and not candidate and not s['retiring'] and s['monitor_failures'] < 2,
+              'monitor unavailable or restart limit reached')
+        check(all(q.get('frozen') or now < q['deadline'] + (120 if m else 0) for q in pending),
+              'unreconciled monitor deadline')
+        if m:
+            live(s, now)
+            text(a['overlap_evidence'])
+        elif s['monitor_hold']:
+            check(all(q.get('sealed') or q.get('frozen') or q['dispatched'] is None for q in pending),
+                  'reconcile the supervision gap first')
+        s['monitor_serial'] += 1
+        new = dict(generation=s['monitor_serial'], started=now, ready=False, ready_deadline=now + 30)
+        if m:
+            s['monitor_candidate'] = new
+        else:
+            s.update(monitor=new, monitor_generation=new['generation'])
+        return
+    check(type(generation) is int, 'invalid monitor generation')
+    if action == 'monitor-exited':
+        retired = next((r for r in s['retiring'] if r['generation'] == generation), None)
+        check(retired and text(a['task_id']) == retired.get('task_id', a['task_id'])
+              and text(a['timer_id']) == retired.get('timer_id', a['timer_id']), 'unregistered monitor exit')
+        s['retiring'].remove(retired)
+        s['events'].append(dict(event=action, monitor=retired, evidence=text(a['evidence'])))
+        return
+    is_candidate = candidate and generation == candidate['generation']
+    selected = candidate if is_candidate else m
+    check(selected and generation == selected['generation'], 'obsolete monitor')
+    if action == 'monitor-ready':
+        expires = selected['started'] + positive(a['duration'])
+        check(not selected['ready'] and now < selected['ready_deadline'] and now < expires <= selected['started'] + 1800
+              and all(q.get('frozen') or now < q['deadline'] + (120 if is_candidate else 0) for q in pending),
+              'invalid monitor ready window')
+        if is_candidate:
+            live(s, now)
+            check(a['task_id'] != m['task_id'] and a['timer_id'] != m['timer_id'] and expires > m['expires'],
+                  'invalid successor monitor')
+            s['retiring'].append(m)
+            s.update(monitor=selected, monitor_candidate=None, monitor_generation=generation)
+        selected.update(ready=True, ready_at=now, expires=expires, task_id=text(a['task_id']), timer_id=text(a['timer_id']))
+        s['monitor_hold'] = None
+        s.setdefault('monitor_windows', {})[str(generation)] = dict(selected)
+        return
+    if action == 'monitor-failed' and not selected['ready']:
+        s['monitor_failures'] += 1
+        s['events'].append(dict(event=action, monitor=selected, evidence=text(a['evidence'])))
+        s['monitor_candidate' if is_candidate else 'monitor'] = None
+        return
+    check(not is_candidate and m['ready'], 'monitor not active')
+    if action == 'monitor-alert':
+        live(s, now)
+        q = s['pending'][segment(a['request_id'])]
+        frozen = bool(q.get('frozen'))
+        reason = 'exit-unverified' if frozen else ('no-progress' if q['acked'] else 'no-ack')
+        deadline = q['stop_deadline'] if frozen else q['deadline']
+        due = sum(now >= deadline + delay for delay in (0, 60, 120))
+        check(type(a['deadline_epoch']) is int and a['deadline_epoch'] == q['deadline_epoch']
+              and type(a['level']) is int and a['level'] == due > q['alert_level'] and a['reason'] == reason
+              and 'exit' not in q and text(a['evidence']), 'stale or duplicate alert')
+        q['alert_level'] = due
+        s['events'].append(dict(a))
+        return
+    evidence = text(a['evidence'])
+    if action == 'monitor-stop':
+        check(not candidate and all(q['dispatched'] is None for q in pending), 'monitor still needed')
+        check(a['task_id'] == m['task_id'] and a['timer_id'] == m['timer_id'], 'wrong monitor exit')
+        s['events'].append(dict(event=action, monitor=m, evidence=evidence))
+        s['monitor'] = None
+        return
+    check(action == 'monitor-hold', 'active monitor failure requires a hold')
+    boundary = a['boundary']
+    if boundary is not None:
+        check(m['ready_at'] <= positive(boundary) <= min(now, m['expires']), 'invalid loss boundary')
+    s['monitor_hold'] = dict(boundary=boundary, evidence=evidence, generation=generation)
+    s['monitor_failures'] += 1
+    retire_monitors(s)
+    for rid, q in s['pending'].items():
+        if q.get('frozen') or q['dispatched'] is None:
+            continue
+        # The hold is durable even when a control file is missing or damaged.
+        # Only the subsequent seal may turn a possible terminal into proof.
+        try:
+            witness = control(s, rid, q, 'witnesses')[1]
+            check(boundary and witness and witness['observed_at'] < boundary, 'no covered terminal')
+            q['loss_boundary'] = min(q.get('loss_boundary', boundary), boundary)
+        except (Invalid, OSError, KeyError, ValueError, TypeError):
+            if 'interaction' in q:
+                q['monitor_interrupted'] = generation
+            freeze(q, evidence, now)
+
+
 def request(s, a):
     rid, role = segment(a['request_id']), a['role']
     mode = a['mode']
     check('.' not in rid and rid not in s['history'] and rid not in s['pending'] and role in ROLES,
           'invalid role or request identifier')
-    check(s['phase'] in WORK and mode in {'ready', 'work', 'consult-readonly', 'check-route'},
+    inspect = s['schema'] == 3 and role == RUNNER and mode == 'inspect'
+    check(s['phase'] in WORK and (inspect or mode in {'ready', 'work', 'consult-readonly', 'check-route'}),
           'invalid request mode or phase')
     check(not any(q.get('frozen') for q in s['pending'].values()), 'reconcile frozen requests first')
     check((role in s['roles']) == (mode != 'ready'), 'expected read-only startup or existing binding')
@@ -1006,6 +1264,21 @@ def request(s, a):
             item = s['unit'] + '-' + sealed if s['unit'] else sealed
             check(item not in p['completed'], 'task sealed; advance or reopen explicitly')
         q['entry_revision'] = p['entry_revision']
+    if s['schema'] == 3:
+        q.update(deadline_epoch=0, alert_level=0)
+        if inspect or role == RUNNER and mode == 'work':
+            q.update(window=a['window'], purpose=a.get('purpose', 'formal'))
+            check(q['purpose'] in ('formal', 'diagnostic') and q['input_id'] == s['plan']['input_id'],
+                  'invalid runner purpose or input')
+            if inspect:
+                check(q['purpose'] == 'formal' and unique(a['checks']) <= plan_checks(s).keys(), 'unknown inspection')
+                current_plan(s)
+                q.update(context(s), checks=a['checks'])
+            elif q['purpose'] == 'diagnostic':
+                check(not {'interaction', 'supplements'}.intersection(a), 'invalid diagnostic')
+                q['diagnostic'] = a['diagnostic']
+            else:
+                check('diagnostic' not in a, 'unexpected diagnostic reference')
     if mode == 'consult-readonly':
         check(role in REVIEWS and ARCH in s['roles'], 'consult requires a reviewer and architect')
         q.update(peer_id=s['roles'][ARCH], peer_generation=s['generations'][ARCH], frozen_review=text(a['evidence']))
@@ -1013,8 +1286,9 @@ def request(s, a):
         q['files'] = grants(s, role, rid, a['files'])
     else:
         check(not a.get('files'), 'read-only request')
-    if s['schema'] == 2 and role == RUNNER and mode == 'work':
-        check(set(a) <= COMMON | {'role', 'mode', 'request_id', 'step', 'input_id', 'files', 'evidence',
+    if s['schema'] in (2, 3) and role == RUNNER and mode == 'work':
+        extra = {'window', 'purpose', 'diagnostic'} if s['schema'] == 3 else set()
+        check(set(a) <= COMMON | extra | {'role', 'mode', 'request_id', 'step', 'input_id', 'files', 'evidence',
                                   'interaction', 'supplements'}, 'unknown runner request field')
         check(len(a['files']) == 1 and q['input_id'] == s['plan']['input_id'], 'invalid report or input')
         report = path(a['files'][0])
@@ -1023,6 +1297,9 @@ def request(s, a):
         if 'interaction' in a:
             q['interaction'] = a['interaction']
             assign_checks(s, q, a['interaction'], interaction=True)
+            if s['schema'] == 3:
+                check(not s['monitor_candidate'] and not s['monitor_hold'], 'monitor handover in progress')
+                policy(authority.authorize, s, q, rid, None, clock()[1])
     else:
         check(not {'interaction', 'supplements'}.intersection(a), 'unexpected batch fields')
     s['pending'][rid] = q
@@ -1070,7 +1347,12 @@ def batch_privilege(spec):
 
 
 def authorize_batch(s, q, a):
+    v3 = s['schema'] == 3
     optional = {'privilege'} & a.keys()
+    if v3:
+        check(not optional and not s['monitor_candidate'] and not s['monitor_hold'],
+              'no privileged grants or grants during monitor handover')
+        executor = helper('runner')
     fields(a, COMMON | optional | {'request_id', 'checks', 'commands', 'batch_budget', 'host_timeout',
                                    'stop_method', 'effects_ref'})
     if optional:
@@ -1081,7 +1363,16 @@ def authorize_batch(s, q, a):
           and 'batch' not in q and 'interaction' not in q, 'batch cannot be authorized')
     budget, host = positive(a['batch_budget']), positive(a['host_timeout'])
     check(host - budget >= 65, 'insufficient host timeout margin')
-    assign_checks(s, q, a['checks'])
+    if v3:
+        planned = plan_checks(s)
+        check(all(planned[cid]['kind'] in ('test', 'build') for cid in unique(a['checks'])),
+              'browser checks require a separate interaction request')
+    if q.get('purpose') == 'diagnostic':
+        current_plan(s)
+        check(unique(a['checks']) <= plan_checks(s).keys(), 'unknown diagnostic target')
+        q['checks'] = a['checks']
+    else:
+        assign_checks(s, q, a['checks'])
     commands = a['commands']
     check(isinstance(commands, list) and commands, 'missing commands')
     trusted = path(str(Path(__file__).resolve().with_name('results.py')))
@@ -1090,7 +1381,9 @@ def authorize_batch(s, q, a):
     module.loader.exec_module(results)
     assigned = set()
     for c in commands:
-        fields(c, ('id', 'argv', 'cwd', 'timeout', 'kind', 'capture', 'requires'))
+        fields(c, {'id', 'argv', 'cwd', 'timeout', 'kind', 'capture', 'requires'} | ({'exec_profile'} if v3 else set()))
+        if v3:
+            profile(s, c, executor)
         cid = segment(c['id'])
         check(cid not in assigned and unique(c['requires'], empty=True) <= assigned, 'invalid command order')
         assigned.add(cid)
@@ -1106,7 +1399,7 @@ def authorize_batch(s, q, a):
             raise Invalid('invalid capture specification') from exc
     check(assigned == {item['command'] for item in s['plan']['checks']
                        if item['id'] in q['checks'] and item['command']}, 'missing planned command')
-    spec = dict(context(s), version=2, task_id=s['task_id'], task_dir=s['task_dir'], session_id=s['session_id'],
+    spec = dict(context(s), version=s['schema'], task_id=s['task_id'], task_dir=s['task_dir'], session_id=s['session_id'],
                 session_generation=s['session_generation'], request_id=a['request_id'], agent_id=q['agent_id'],
                 generation=q['generation'], boot_id=s['boot_id'], checks=q['checks'], commands=commands,
                 batch_budget=budget, host_timeout=host, stop_method=text(a['stop_method']),
@@ -1114,6 +1407,8 @@ def authorize_batch(s, q, a):
     if optional:
         spec['privilege'] = dict(a['privilege'], uid=uid, gid=gid)
         batch_privilege(spec)
+    if v3:
+        policy(authority.authorize, s, q, a['request_id'], spec, clock()[1])
     q.update(batch=spec, batch_sha256=digest(spec))
 
 
@@ -1125,6 +1420,8 @@ def match(q, a):
 def freeze(q, reason, now):
     if not q.get('frozen'):
         q.update(frozen=reason, stop_deadline=now + 60)
+        if 'deadline_epoch' in q:
+            q.update(deadline_epoch=q['deadline_epoch'] + 1, alert_level=0)
         if 'command' in q:
             q['stopped_command'] = q.pop('command')
         if 'batch' in q:
@@ -1421,7 +1718,7 @@ def batch_binding(s, rid, q, entry):
     frozen = bool(q.get('frozen'))
     spec = q['stopped_batch' if frozen else 'batch']
     report = str(Path(s['task_dir']) / 'verification' / rid / (entry['phase'] + '.md'))
-    expected = dict(entry, version=2, task_id=s['task_id'], task_dir=s['task_dir'], request_id=rid,
+    expected = dict(entry, version=s['schema'], task_id=s['task_id'], task_dir=s['task_dir'], request_id=rid,
                     session_id=text(q['session_id']), agent_id=text(q['agent_id']), generation=q['generation'],
                     checks=q['checks'], report=report)
     if 'task_id' not in q:
@@ -1553,14 +1850,83 @@ def runner_proof(s, q, a, manual_boot, confirmation):
     return proof
 
 
+def interrupted_interaction(s, q, a):
+    """Reconcile an interrupted browser turn without manufacturing a report."""
+    rid = segment(a['request_id'])
+    cancelled = s['phase'] == 'cancelled'
+    check(cancelled or (q.get('monitor_interrupted') and a['not_cancelled'] is True and q['phase'] == s['phase']
+                        and q['phase_revision'] == s['phase_revision']), 'unconfirmed interaction interruption')
+    check(q.get('frozen') and q['dispatched'] and q['role'] == RUNNER
+          and q['mode'] == 'work' and q['session_id'] == s['session_id'] and q['agent_id'] == s['roles'][RUNNER]
+          and q['generation'] == s['generations'][RUNNER] and q['grant']['request_id'] == rid
+          and q['interaction_sha256'] == a['interaction_sha256'] == digest([q['grant'], q['interaction']])
+          and s['authority']['reservations'][rid] == dict(grant=digest(q['grant']), state='reserved')
+          and 'outcome' not in a and 'interaction_ref' not in a and 'usable' not in a,
+          'invalid cancelled interaction binding')
+    result = round_exit(q, a)
+    check(a['process_state'] == 'absent' and a['effects_absent'] is True and text(a['interaction_audit'])
+          and (not q['acked'] or type(a['ack_revision']) is int and text(q['ack_terminal']))
+          and (not q.get('execution_task_id') or q['acked'] and text(a['execution_terminal'])),
+          'unreconciled browser interaction')
+    report = Path(q['report'])
+    anchor, expected = q['files'][str(report)]
+    check(list(track(Path(anchor), True)[:2]) == expected and artifact(report)[0] == a['report_sha256'],
+          'interaction report or parent changed')
+    result.update(usable=[], report_sha256=a['report_sha256'], interaction_audit=a['interaction_audit'],
+                  process_state='absent', effects_absent=True, execution_terminal=a.get('execution_terminal'))
+    if not cancelled:
+        if a.get('issues'):
+            policy(authority.record_issues, s, rid, q, a['issues'])
+        s['authority'].setdefault('interrupted', {})[rid] = dict(
+            exit_sha256=digest(result), phase_revision=q['phase_revision'], scope=q['grant']['scope'],
+            resources=policy(authority.browser_assets, s['plan'], q['checks']), reviews={})
+    release_reservation(s, rid, False)
+    return result
+
+
 def proof(s, q, a, manual_boot=None, confirmation=None):
+    if s['schema'] == 3 and 'interaction' in q and (s['phase'] == 'cancelled' or q.get('monitor_interrupted')):
+        return interrupted_interaction(s, q, a)
     result = dict(terminal=text(a['terminal']), side_effects=text(a['side_effects']))
     if manual_boot and 'task_id' not in q:
         result['process_audit'] = text(a['process_audit'])
     else:
         check(a['task_id'] == q['task_id'], 'host task mismatch')
-    if s['schema'] == 2 and q['mode'] == 'work' and q['role'] == RUNNER:
+    if s['schema'] in (2, 3) and q['mode'] == 'work' and q['role'] == RUNNER:
         result.update(runner_proof(s, q, a, manual_boot, confirmation))
+        if s['schema'] == 3:
+            rid = a['request_id']
+            check(a.get('execution_task_id') == q.get('execution_task_id') and
+                  a.get('report_task_id') == q.get('report_task_id'), 'execution or report terminal missing')
+            if q.get('execution_task_id'):
+                result['execution_task_id'] = text(a['execution_task_id'])
+            refund = False
+            if 'batch_sha256' in q:
+                spec = q.get('batch') or q['stopped_batch']
+                files, records = inventory(Path(q['report']).parent, spec, manual=bool(manual_boot))
+                batch = records.get('.batch.json')
+                if q.get('frozen') or manual_boot and 'outcome' not in a:
+                    attempt_hash, attempt = control(s, rid, q, 'attempts')
+                    if attempt and (not manual_boot or spec['boot_id'] == manual_boot):
+                        confirm_terminal_exit(attempt['executor'])
+                    check(attempt or manual_boot, 'no attempt; use the pre-launch exit protocol')
+                    result.update(attempt=attempt_hash)
+                    if s['phase'] != 'cancelled' and not q.get('issues'):
+                        policy(authority.record_issues, s, rid, q, a['issues'])
+                else:
+                    result['controls'] = terminal_controls(s, rid, q, files, batch)
+                    if q.get('sealed'):
+                        original = dict(files, **{Path(q['report']).name: None})
+                        check(original == q['sealed']['inventory'] and result['controls'] == q['sealed']['controls'],
+                              'sealed evidence changed')
+                    refund = batch['reason'] == 'preflight_rejected'
+                    check(result['report_sha256'] and artifact(Path(q['report']), True)[1].decode('utf-8').strip(),
+                          'missing report; seal the terminal batch')
+            else:
+                check(q.get('execution_task_id') and result['report_sha256'], 'incomplete interaction handoff')
+            if q['purpose'] == 'diagnostic':
+                result['usable'] = []
+            release_reservation(s, rid, refund)
         return result
     command = q.get('command') or q.get('stopped_command')
     if command:
@@ -1579,13 +1945,13 @@ def proof(s, q, a, manual_boot=None, confirmation=None):
 def archive(s, rid, outcome, evidence):
     q = s['pending'].pop(rid)
     q.update(outcome=outcome, evidence=evidence)
-    if s['schema'] == 2:
+    if s['schema'] in (2, 3):
         q['finished_revision'] = s['revision'] + 1
     s['history'][rid] = q
     recovery = s['recoveries'].get(q['role'])
     if recovery and (outcome in {'complete', 'blocked', 'need-info'} or
                      (outcome == 'bound' and recovery['mode'] == 'ready')):
-        if s['schema'] != 2 or q['role'] != RUNNER or (
+        if s['schema'] not in (2, 3) or q['role'] != RUNNER or (
                 q['mode'] == recovery['mode'] and q['step'] == recovery['step']):
             del s['recoveries'][q['role']]
     if q['mode'] == 'consult-readonly' and q['dispatched'] is not None:
@@ -1601,7 +1967,7 @@ def retire(s, role):
 
 
 def retry(s, rid, q, rebuild):
-    if s['schema'] == 2 and q['role'] == RUNNER and q['mode'] == 'work':
+    if s['schema'] in (2, 3) and q['role'] == RUNNER and q['mode'] == 'work':
         s['recoveries'][RUNNER] = dict(step=q['step'], mode='work', request_id=rid, phase_revision=q['phase_revision'])
     elif q['mode'] in {'work', 'ready', 'check-route'}:
         s['recoveries'].setdefault(q['role'], dict(step=q['step'], mode=q['mode']))
@@ -1673,21 +2039,406 @@ def batch_progress(q, a, now, evidence):
     q['progress'].append(dict(event, deadline=q['deadline']))
 
 
+def profile(s, cmd, executor):
+    policy(executor.validate_profile, cmd, s['plan']['files'])
+    bound = cmd['exec_profile']
+    if bound['script']:
+        script = bound['script']
+        check(s['plan']['files'].get(script['path']) == script['sha256'], 'script missing from input inventory')
+    for item in ('script', 'launcher', 'program', 'home'):
+        if bound[item]:
+            track(Path(bound[item]['path']), item == 'home')
+
+
+def control(s, rid, q, kind):
+    folder = directory(str(Path(s['task_dir']) / '.runtime' / kind))
+    track(folder, True)
+    check(stat.S_IMODE(folder.stat().st_mode) == 0o700 and folder.stat().st_uid == os.getuid(), 'unsafe control area')
+    p = folder / (segment(rid) + '.json')
+    fingerprint, raw = artifact(p, True)
+    if raw is None:
+        return None, None
+    check(stat.S_IMODE(p.stat().st_mode) == 0o600 and p.stat().st_uid == os.getuid(), 'unsafe execution control')
+    rec = json.loads(raw, object_pairs_hook=unique_fields)
+    spec = q.get('batch') or q['stopped_batch']
+    base = dict(request_id=rid, batch_sha256=q['batch_sha256'], generation=q['generation'], boot_id=spec['boot_id'])
+    extra = {'action', 'executor', 'attempted_at'} if kind == 'attempts' else {
+        'monitor_generation', 'expires', 'observed_at', 'inventory'}
+    fields(rec, base.keys() | extra)
+    check(digest({k: rec[k] for k in base}) == digest(base) and spec['request_id'] == rid
+          and digest(spec) == base['batch_sha256'] and q.get('execution_task_id') and q['acked'], 'wrong control binding')
+    if kind == 'attempts':
+        process(rec['executor'], False)
+        check(rec['action'] in ('run-batch', 'reject-batch') and q['execution_time'] <= positive(rec['attempted_at'])
+              < q['launch_deadline'], 'invalid execution attempt')
+    else:
+        monitor = s['monitor_windows'][str(rec['monitor_generation'])]
+        check(type(rec['monitor_generation']) is int and monitor['expires'] == rec['expires']
+              and monitor['ready_at'] <= positive(rec['observed_at']) < monitor['expires'], 'invalid witness window')
+    return fingerprint, rec
+
+
+def terminal_controls(s, rid, q, files, batch=None):
+    attempt_hash, attempt = control(s, rid, q, 'attempts')
+    witness_hash, witness = control(s, rid, q, 'witnesses')
+    machine = {name: h for name, h in files.items() if h and name != Path(q['report']).name}
+    check(attempt and witness and machine.get('.batch.json') and witness['inventory'] == machine
+          and witness['observed_at'] < q.get('loss_boundary', math.inf), 'missing or mismatched terminal witness')
+    if batch:
+        check(attempt['executor'] == batch['executor'] and batch['status'] in ('stopped', 'finished')
+              and (attempt['action'] == 'reject-batch') == (batch['reason'] == 'preflight_rejected')
+              and attempt['attempted_at'] <= batch['started_at'] <= batch['finished_at'] <= witness['observed_at']
+              <= clock()[1], 'terminal outside supervision')
+    return dict(attempt=attempt_hash, witness=witness_hash)
+
+
+def round_exit(q, a):
+    match(q, a)
+    check(a['task_id'] == q['task_id'] and a.get('execution_task_id') == q.get('execution_task_id')
+          and a.get('report_task_id') == q.get('report_task_id') and a.get('ack_revision') == q.get('ack_revision')
+          and all(text(a[k]) for k in ('terminal', 'side_effects', 'no_writers', 'process_audit')),
+          'missing host round exit evidence')
+    return {k: a[k] for k in ('task_id', 'terminal', 'side_effects', 'no_writers', 'process_audit',
+                               'execution_task_id', 'report_task_id', 'ack_revision') if k in a}
+
+
+def empty_site(s, rid, q):
+    anchor, expected = q['files'][q['report']]
+    folder = Path(q['report']).parent
+    check(list(track(Path(anchor), True)[:2]) == expected and not q.get('progress') and not q.get('interaction_ref')
+          and not q.get('report_started') and not q.get('sealed'), 'execution or report traces present')
+    for kind in ('attempts', 'witnesses'):
+        check(control(s, rid, q, kind)[0] is None, 'execution control exists')
+    if track(folder, True):
+        check(stat.S_IMODE(folder.stat().st_mode) == 0o700 and not list(folder.iterdir()), 'execution traces present')
+    check(not track(Path(q['report'])), 'report exists')
+
+
+def release_reservation(s, rid, refund):
+    reservation = s['authority']['reservations'].get(rid)
+    if reservation:
+        check(reservation['state'] == 'reserved', 'reservation already settled')
+        reservation['state'] = 'returned' if refund else 'consumed'
+
+
+def no_launch(s, rid, q, a, now):
+    action = a['action']
+    check(q['dispatched'] is not None and a['batch_sha256'] == q['batch_sha256'] and q['phase'] == s['phase']
+          and q['agent_id'] == s['roles'][RUNNER] and q['generation'] == s['generations'][RUNNER]
+          and q['session_id'] == s['session_id'], 'obsolete batch')
+    match(q, a)
+    evidence = text(a['evidence'])
+    if action == 'stop-before-launch':
+        check(not q.get('revoked'), 'already revoked')
+        freeze(q, evidence, now)
+        q['revoked'] = s['revision'] + 1
+        policy(authority.record_issues, s, rid, q, a['issues'])
+        return
+    check(q.get('revoked') and q.get('frozen') and not q.get('exit') and a['process_state'] == 'absent'
+          and a['not_cancelled'] is True, 'prior revocation and exit audit required')
+    q['exit'] = dict(round_exit(q, a), usable=[], call_audit=text(a['call_audit']))
+    spec = batch_binding(s, rid, q, context(s))
+    if action == 'archive-no-launch':
+        check(a['call_state'] in ('none', 'host-blocked') and a['effects_absent'] is True, 'unconfirmed non-start')
+        empty_site(s, rid, q)
+        release_reservation(s, rid, True)
+        archive(s, rid, 'revoked-unstarted', evidence)
+        return
+    files, records = inventory(Path(q['report']).parent, spec, manual=True)
+    attempt_hash, attempt = control(s, rid, q, 'attempts')
+    check(attempt and attempt['action'] == a['attempt_action'] and not control(s, rid, q, 'witnesses')[0],
+          'not an interrupted attempt')
+    process(attempt['executor'], True)
+    check('.batch.json' not in records or records['.batch.json']['status'] == 'running', 'terminal batch exists')
+    q['exit'].update(audit_batch(q, a, files, records, s['boot_id'], a['user_confirmation']),
+                     attempt=attempt_hash, barrier_audit=text(a['barrier_audit']), independent=text(a['independent']))
+    policy(authority.record_issues, s, rid, q, [dict(q['issues'][0], code='EXECUTION_UNKNOWN',
+                                                   observation=False, effects='unknown')])
+    release_reservation(s, rid, False)
+    archive(s, rid, 'execution_unknown', evidence)
+
+
+def seal(s, rid, q, a, now):
+    spec = batch_binding(s, rid, q, context(s))
+    check(not q.get('frozen') and q.get('execution_task_id') and not q.get('report_task_id')
+          and a['batch_sha256'] == q['batch_sha256'] and text(a['command_exit']), 'invalid terminal handoff')
+    current_plan(s)
+    files, records = inventory(Path(q['report']).parent, spec)
+    check(files[Path(q['report']).name] is None, 'report exists; do not overwrite')
+    batch_result(q, files, records, now)
+    batch = records['.batch.json']
+    controls = terminal_controls(s, rid, q, files, batch)
+    sealed = dict(inventory=files, controls=controls, finished_at=batch['finished_at'])
+    if a['action'] == 'seal-report':
+        check(not q.get('sealed') and (not s['monitor_hold'] or q.get('loss_boundary')), 'not eligible for sealing')
+        q.update(sealed=sealed, execution_exit=round_exit(q, a), command_exit=text(a['command_exit']),
+                 terminal_sha256=files['.batch.json'], report_started=batch['finished_at'])
+        if not q.get('report_renewed'):
+            q['deadline'] = batch['finished_at'] + q['window']['report']
+    else:
+        match(q, a)
+        live(s, now)
+        check(q['sealed'] == sealed and not s['monitor_candidate'] and now < q['deadline']
+              and a['ack_revision'] == q['ack_revision'] and text(a['evidence']), 'report recovery unavailable')
+        q['report_task_id'] = text(a['task_id'])
+
+
+def approved_entry(s, request, scope):
+    """Verify a recorded entry against its own approval, not a replacement plan."""
+    version = s['authority']['scope_versions'][scope]
+    matches = [e for e in s['events'] if e.get('phase_revision') == request['phase_revision'] and 'plan' in e]
+    check(len(matches) == 1, 'missing or ambiguous original entry')
+    entry = matches[0]
+    approval = version['approval']
+    snapshot = dict(s, approval=approval, phase=entry['phase'], unit=entry['unit'], plan=entry['plan'],
+                    scope=entry['scope'], phase_revision=entry['phase_revision'], progress=version,
+                    authority=dict(scope=scope, mandatory=version['mandatory']))
+    check(approval == entry['approval'] and s['authority']['approved_coverage'][digest(approval)] ==
+          digest(version['mandatory']) and digest(context(snapshot)) == digest({k: request[k] for k in context(snapshot)}),
+          'original approval or request changed')
+    policy(authority.validate_plan, snapshot, entry['plan'], entry['phase'])
+    return entry['plan']
+
+
+def supervision_origin(s, q, issue):
+    rid = issue['request_id']
+    origin = s['history'][rid]
+    check(issue['code'] == 'SUPERVISION_UNSUPPORTED' and issue['effects'] == 'none'
+          and origin['outcome'] in ('blocked', 'need-info') and origin['role'] == RUNNER
+          and origin['phase_revision'] == issue['phase_revision'] and issue in authority.relevant(s, q)
+          and (origin['phase_revision'] < q['phase_revision'] or
+               origin['phase_revision'] == q['phase_revision'] and origin['input_stamp'] == q['input_stamp']
+               and issue['scope'] == s['authority']['scope']), 'not a reviewable foreground capability gap')
+    approved_entry(s, origin, issue['scope'])
+    approved_entry(s, q, s['authority']['scope'])
+    if origin['mode'] == 'inspect':
+        check(text(origin['terminal']) and origin['acked'], 'unconfirmed inspection')
+        return
+    # A completed or partially executed batch is not a preflight rejection.
+    # Keep the original entry binding even when a later phase uses the resource.
+    check(origin['mode'] == 'work' and origin['purpose'] == 'formal' and not origin.get('frozen')
+          and origin.get('execution_task_id') and not origin['exit']['usable']
+          and s['authority']['reservations'][rid]['state'] == 'returned'
+          and all(text(origin['exit'][k]) for k in ('terminal', 'command_exit', 'no_writers', 'side_effects')),
+          'unconfirmed preflight exit')
+    spec = batch_binding(s, rid, origin, {k: origin[k] for k in context(s)})
+    check(spec['grant']['scope'] == issue['scope'] and spec['grant']['plan_sha256'] == origin['plan_sha256']
+          and s['authority']['reservations'][rid]['grant'] == digest(spec['grant']), 'original supervision grant changed')
+    check_history(s, rid, origin)
+    files, records = inventory(Path(origin['report']).parent, spec)
+    batch = records['.batch.json']
+    check(batch['status'] == 'stopped' and batch['reason'] == 'preflight_rejected'
+          and all(m['status'] == 'not_run' and m['reason'] == batch['reason'] for m in batch['members']),
+          'expected a complete preflight rejection')
+    if spec['boot_id'] == s['boot_id']:
+        batch_result(origin, files, records, clock()[1])
+    else:
+        validate_record(batch, receipt_keys(origin), BATCH_KEYS, False)
+
+
+def inspect_result(s, rid, q, a):
+    check(q['acked'] and a['task_id'] == q['task_id'] and text(a['terminal']) and text(a['review'])
+          and a['outcome'] in ('ready', 'blocked', 'need-info'), 'invalid read-only review result')
+    current_plan(s)
+    if a['outcome'] == 'ready':
+        check(not a.get('issues'), 'inspection still blocked')
+        key = authority.inspection_key(s, q)
+        for interrupted in unique(a.get('resume_interactions', []), empty=True):
+            audit = s['authority']['interrupted'][interrupted]
+            old = s['history'][interrupted]
+            prior = approved_entry(s, old, audit['scope'])
+            current = approved_entry(s, q, s['authority']['scope'])
+            check(key not in audit['reviews'] and old['outcome'] == 'interaction-interrupted'
+                  and old['grant']['scope'] == audit['scope'] and old['grant']['request_id'] == interrupted
+                  and old['interaction_sha256'] == digest([old['grant'], old['interaction']])
+                  and s['authority']['reservations'][interrupted] == dict(grant=digest(old['grant']), state='consumed')
+                  and old['exit']['effects_absent'] is True and old['exit']['usable'] == []
+                  and digest(old['exit']) == audit['exit_sha256'] and artifact(Path(old['report']))[0] == old['exit']['report_sha256']
+                  and old['phase_revision'] == audit['phase_revision'] < q['phase_revision']
+                  and audit['resources'] == policy(authority.browser_assets, prior, old['checks'])
+                  and policy(authority.overlaps_browser, audit, current, q['checks']),
+                  'reopen and review the interrupted browser resource')
+            audit['reviews'][key] = dict(request_id=rid, scope=s['authority']['scope'], entry=q['phase_revision'])
+        for issue_id, proof in a.get('resolutions', {}).items():
+            issue = s['authority']['issues'][issue_id]
+            check(not issue['disputed'] and issue['effects'] != 'unknown' and text(proof['difference'])
+                  and (proof['kind'] == 'foreground' or not issue.get('resolved')
+                       and issue['code'] in {'UNSAFE_FIXTURE', 'CAPTURE_INCOMPLETE', 'TECHNICAL_PROOF_MISSING'}
+                       and set(issue['checks']) <= set(q['checks'])), 'not resolvable here')
+            if proof['kind'] == 'foreground':
+                fields(proof, {'kind', 'difference', 'commands', 'batch_budget', 'host_timeout', 'stop_method'})
+                supervision_origin(s, q, issue)
+                envelope = policy(authority.supervision, s['plan'], q['checks'], proof)
+                executor = helper('runner')
+                for cmd in proof['commands']:
+                    profile(s, cmd, executor)
+                bounds = policy(authority.window, q, proof)
+                check(sum(bounds.values()) < 1800, 'unmonitorable foreground envelope')
+                if issue.get('resolved'):
+                    issue.setdefault('previous_reviews', []).append(issue['resolved'])
+                proof = dict(kind='foreground', difference=proof['difference'], envelope=envelope, key=key)
+            elif proof['kind'] == 'fixture':
+                check(issue['code'] == 'UNSAFE_FIXTURE' and issue.get('fixture') and proof['sha256'] ==
+                      policy(authority.facts, s, issue['group'], issue['fixture']) != issue['facts'], 'no changed fixture')
+            else:
+                diag = s['history'][proof['request_id']]
+                check(issue['observation'] and proof['kind'] == 'diagnostic' and diag['purpose'] == 'diagnostic'
+                      and diag['outcome'] == 'complete' and diag['diagnostic']['issue_id'] == issue_id
+                      and diag['diagnostic']['version'] == issue['version'] and not diag['exit']['usable']
+                      and artifact(Path(diag['report']))[0] == diag['exit']['report_sha256']
+                      and inventory(Path(diag['report']).parent, diag['batch'])[0] == diag['exit']['inventory']
+                      and terminal_controls(s, proof['request_id'], diag, diag['exit']['inventory']) == diag['exit']['controls'],
+                      'no verified diagnostic evidence')
+            issue['resolved'] = dict(proof, inspect=rid)
+        s['authority']['inspected'][key] = digest([key, rid, a['review']])
+    else:
+        policy(authority.record_issues, s, rid, q, a['issues'])
+    q.update(review=a['review'], terminal=a['terminal'])
+    archive(s, rid, a['outcome'], text(a['evidence']))
+
+
+def runner_action(s, rid, q, a, now):
+    action = a['action']
+    if action == 'dispatched':
+        check(not s['monitor_candidate'], 'monitor switch pending')
+    if q['role'] != RUNNER or q['mode'] not in ('work', 'inspect'):
+        return False
+    if action in ('dispatched', 'execution-launched', 'redeliver') or action == 'ack' and not q['acked']:
+        current_plan(s)
+        if 'batch' in q:
+            executor = helper('runner')
+            for cmd in q['batch']['commands']:
+                profile(s, cmd, executor)
+    if action == 'withdraw':
+        release_reservation(s, rid, True)
+    if action in ('stop-before-launch', 'archive-no-launch', 'archive-uncertain'):
+        no_launch(s, rid, q, a, now)
+        return True
+    if action in ('seal-report', 'report-only'):
+        seal(s, rid, q, a, now)
+        return True
+    if action in ('restore', 'rebuild') and q['mode'] == 'work':
+        check(q.get('issues') and not q.get('sealed'), 'unresolved exit or report recovery')
+    if action in ('withdraw', 'freeze', 'launched', 'exit', 'restore', 'rebuild', 'authorize-batch', 'dispatched'):
+        return False
+    check(not q.get('frozen') and q['phase'] == s['phase'] and q['dispatched'] and 'task_id' in q,
+          'not a live runner request')
+    match(q, a)
+    if q['mode'] == 'inspect':
+        if action == 'finish':
+            inspect_result(s, rid, q, a)
+            return True
+        check(action == 'ack', 'read-only inspection')
+        return False
+    key = 'batch_sha256' if 'batch' in q else 'interaction_sha256'
+    check(a[key] == q[key], 'request digest mismatch')
+    if action == 'ack':
+        check(a['task_id'] == q['task_id'] and text(a['terminal']), 'missing terminal ACK round')
+        if q['acked']:
+            check(q['ack_terminal'] == a['terminal'] and q['ack_evidence'] == text(a['evidence']), 'conflicting ACK')
+            return True
+        q.update(ack_revision=s['revision'] + 1, ack_terminal=a['terminal'])
+        return False
+    check(q['acked'] and type(a['ack_revision']) is int and a['ack_revision'] == q['ack_revision'], 'ACK not committed')
+    if action in ('execution-launched', 'redeliver'):
+        check(not q.get('execution_task_id') and not q.get('sealed') and text(a['evidence']), 'execution round active')
+        empty_site(s, rid, q)
+        if action == 'redeliver':
+            check(not q.get('redelivered') and a['inactive'] is True and text(a['host_audit']), 'notification already sent')
+            q['redelivered'] = a['host_audit']
+        else:
+            q.update(execution_task_id=text(a['task_id']), execution_time=now)
+        return True
+    check(q.get('execution_task_id') and a['execution_task_id'] == q['execution_task_id'], 'wrong execution round')
+    if action == 'archive-report':
+        check(q.get('sealed') and (now >= q['deadline'] or q.get('report_task_id') or text(a['role_lost'])),
+              'report still recoverable')
+        files, records = inventory(Path(q['report']).parent, q['batch'])
+        batch_result(q, files, records, now)
+        check(files == q['sealed']['inventory'] and terminal_controls(s, rid, q, files, records['.batch.json'])
+              == q['sealed']['controls'], 'sealed terminal changed or report exists')
+        q['exit'] = dict(round_exit(q, a), usable=[], inventory=files, controls=q['sealed']['controls'])
+        policy(authority.record_issues, s, rid, q, a['issues'])
+        release_reservation(s, rid, records['.batch.json']['reason'] == 'preflight_rejected')
+        archive(s, rid, 'report-missing', text(a['evidence']))
+        return True
+    if action == 'finish':
+        check(not q.get('sealed') or q.get('report_task_id') and a['report_task_id'] == q['report_task_id'],
+              'report-only launch missing')
+        if a['outcome'] != 'complete':
+            policy(authority.record_issues, s, rid, q, a['issues'])
+        else:
+            check(not a.get('issues'), 'unresolved issues')
+    else:
+        check('batch' in q and action in ('progress', 'checkpoint'), 'unsupported runner extension')
+    return False
+
+
+def commit_guard(previous, s, a, now):
+    action = a['action']
+    rid = a.get('request_id')
+    if s['phase'] == 'cancelled':
+        return False
+    if action in ('request', 'authorize-batch'):
+        q = s['pending'][rid]
+        grant = (q.get('batch') or q).get('grant')
+        if grant:
+            check(grant['expires'] - now > sum(grant['bounds'].values()), 'grant expired during authorization')
+            if s['monitor'] and s['monitor']['ready']:
+                live(s, now)
+    if rid not in previous['pending']:
+        return False
+    old = previous['pending'][rid]
+    q = s['pending'].get(rid) or s['history'][rid]
+    if action == 'ack' and old['acked']:
+        return True
+    if action in ('dispatched', 'ack', 'execution-launched', 'redeliver', 'progress', 'checkpoint', 'report-only', 'finish'):
+        live(s, now)
+        if action != 'dispatched':
+            check(now < old['deadline'] or action == 'progress' and not old.get('report_started'), 'expired request')
+    if 'window' in q:
+        if action in ('dispatched', 'ack', 'execution-launched', 'redeliver'):
+            stage = {'dispatched': 'dispatch', 'ack': 'ack'}.get(action, 'launch')
+            policy(authority.admit, s, old if action == 'ack' else q, now, stage)
+            if action == 'ack':
+                q.update(deadline=q['ack_time'] + q['window']['preflight'], launch_deadline=q['ack_time'] + q['window']['preflight'])
+            if action == 'execution-launched' and 'interaction' in q:
+                q['deadline'] = now + q['window']['interaction'] + q['window']['report']
+        if action == 'progress':
+            if q.get('report_renewed'):
+                check(old.get('report_started') and text(a['progress_ref']), 'substantive report progress required')
+            else:
+                q['deadline'] = q['report_started'] + q['window']['report']
+            q['deadline'] = min(q['deadline'], s['monitor']['expires'] - q['window']['margin'])
+            check(now < q['deadline'], 'report period expired')
+    if old['deadline'] != q['deadline']:
+        q.update(deadline_epoch=old['deadline_epoch'] + 1, alert_level=0)
+    return False
+
+
 def update_request(root, s, a, now):
     action, rid = a['action'], segment(a['request_id'])
     check(rid in s['pending'], 'request not pending')
     q = s['pending'][rid]
     role = q['role']
-    if s['schema'] == 2:
+    if s['schema'] in (2, 3):
         legacy = {'command', 'stopped_command', 'command_sha256', 'receipt_sha256'}
         check(not legacy.intersection(a) and ('command_id' not in a or action == 'checkpoint'),
               'legacy fields in a batch task')
         if 'interaction' in q:
-            check(not {'commands', 'batch', 'batch_sha256', 'command_exit', 'no_writers'}.intersection(a),
-                  'command fields for interactive work')
+            forbidden = {'commands', 'batch', 'batch_sha256', 'command_exit', 'no_writers'}
+            if s['schema'] == 3 and action == 'exit' and (s['phase'] == 'cancelled' or q.get('monitor_interrupted')):
+                forbidden.remove('no_writers')
+            check(not forbidden.intersection(a), 'command fields for interactive work')
     else:
         check(not {'commands', 'batch', 'batch_sha256', 'interaction', 'supplements'}.intersection(a),
               'batch fields in a legacy task')
+    if s['schema'] == 3:
+        if any(issue.get('code') == 'USER_CANCELLED' for issue in a.get('issues', [])):
+            change(root, s, dict(action='cancel', evidence='USER_CANCELLED'), now)
+            return
+        if runner_action(s, rid, q, a, now):
+            return
     if action == 'withdraw':
         check(q['dispatched'] is None, 'cannot withdraw dispatched work')
         archive(s, rid, 'withdrawn', text(a['evidence']))
@@ -1715,6 +2466,8 @@ def update_request(root, s, a, now):
             q['peer_exit'] = text(a['peer_exit'])
         if s['phase'] == 'cancelled':
             archive(s, rid, 'cancelled', q['exit'])
+        elif s['schema'] == 3 and q.get('monitor_interrupted') and 'interaction' in q:
+            archive(s, rid, 'interaction-interrupted', text(a['evidence']))
         return
     if action == 'end-consult':
         check(q['mode'] == 'consult-readonly' and 'exit' in q and 'peer_exit' in q,
@@ -1732,9 +2485,9 @@ def update_request(root, s, a, now):
             retire(s, role)
         return
     check(not q.get('frozen') and q['phase'] == s['phase'], 'frozen or obsolete request')
-    runner = s['schema'] == 2 and role == RUNNER and q['mode'] == 'work'
+    runner = s['schema'] in (2, 3) and role == RUNNER and q['mode'] == 'work'
     if action == 'authorize-batch':
-        check(runner, 'batch authorization requires a v2 runner')
+        check(runner, 'batch authorization requires a batch runner')
         authorize_batch(s, q, a)
         return
     if action == 'authorize-command':
@@ -1827,11 +2580,23 @@ def reconcile(root, s, a, session, boot, now):
           'new session already in use')
     record = dict(action=a['action'], previous_session=s['session_id'], previous_boot=s['boot_id'],
                   previous_monitor=s['monitor'], owner_exit=text(a['owner_exit']), evidence=text(a['evidence']))
+    if s['schema'] == 3:
+        retire_monitors(s)
+        expected = {str(m['generation']): m for m in s['retiring']}
+        exits = a.get('monitor_exits', {})
+        check(exits.keys() == expected.keys(), 'audit all monitor generations before takeover')
+        for generation, m in expected.items():
+            audit = exits[generation]
+            check(text(audit['task_id']) == m.get('task_id', audit['task_id']) and
+                  text(audit['timer_id']) == m.get('timer_id', audit['timer_id']) and text(audit['terminal']),
+                  'missing monitor or timer terminal')
+        record.update(monitor_exits=exits, prior_hold=s['monitor_hold'])
+        s.update(retiring=[], monitor_hold=None, monitor_generation=s['monitor_serial'])
     if closing:
         record.update(auditor=session, user_confirmation=text(a['user_confirmation']))
     reuse = {rid for rid, ex in a.get('exits', {}).items() if 'outcome' in ex}
     if reuse:
-        check(s['schema'] == 2, 'explicit resume outcomes require a v2 batch')
+        check(s['schema'] in (2, 3) and not record.get('prior_hold'), 'explicit resume requires supervised batches')
         current(s, boot, now)
         check(not closing and reuse <= s['pending'].keys(), 'expected pending batches for resume')
     for rid, q in list(s['pending'].items()):
@@ -1843,14 +2608,21 @@ def reconcile(root, s, a, session, boot, now):
                   and q['generation'] == s['generations'][RUNNER] and q['agent_id'] == s['roles'][RUNNER]
                   and q['session_id'] == s['session_id'] and q['batch']['session_generation'] == s['session_generation']
                   and q['batch']['boot_id'] == boot, 'cannot reuse this request on resume')
+        if s['schema'] == 3 and q['dispatched'] is None:
+            release_reservation(s, rid, True)
         if q['dispatched'] is not None:
             ex = a['exits'][rid]
+            if s['schema'] == 3 and rid in reuse and outcome == 'blocked':
+                policy(authority.record_issues, s, rid, q, ex['issues'])
             check(ex['request_id'] == rid and (closing or ex['not_cancelled'] is True), 'missing manual exit evidence')
             q['exit'] = proof(s, q, ex, boot, a.get('user_confirmation'))
             if q.get('peer_id'):
                 q['peer_exit'] = text(ex['peer_exit'])
             if outcome == 'manual-resume':
-                retry(s, rid, q, True)
+                if s['schema'] == 3 and q.get('monitor_interrupted') and 'interaction' in q:
+                    outcome = 'interaction-interrupted'
+                else:
+                    retry(s, rid, q, True)
         archive(s, rid, outcome, record['evidence'])
     s['events'].append(record)
     if closing:
@@ -1866,7 +2638,17 @@ def reconcile(root, s, a, session, boot, now):
 
 def change(root, s, a, now):
     action = a['action']
-    if action == 'phase':
+    if s['schema'] == 3 and action == 'reopen-units':
+        reopen_units(s, a)
+    elif s['schema'] == 3 and action == 'next-unit':
+        unresolved(s)
+        check(s['phase'] == 'verify' and s['unit'] + '-T3' in s['progress']['completed']
+              and a['batch_refs'] == s['progress']['completed'][s['unit'] + '-T3']['batch_refs']
+              and not s['monitor_hold'] and not s['monitor_candidate'] and not s['retiring'] and not drift(s)[0],
+              'unfinished or untrusted verification')
+        gate(s, a)
+        advance_unit(s, a)
+    elif action == 'phase':
         phase(s, a)
     elif action == 'task-complete':
         check('progress' in s, 'unmanaged task')
@@ -1885,19 +2667,26 @@ def change(root, s, a, now):
             if raw not in s['protected']:
                 s['protected'].append(raw)
     elif action.startswith('monitor-'):
-        monitor(s, a, now)
+        if s['schema'] == 3:
+            monitor_v3(s, a, now)
+        else:
+            monitor(s, a, now)
     elif action == 'request':
         request(s, a)
     elif action == 'cancel':
         for rid, q in list(s['pending'].items()):
             if q['dispatched'] is None or 'exit' in q:
+                if s['schema'] == 3 and q['dispatched'] is None:
+                    release_reservation(s, rid, True)
                 archive(s, rid, 'cancelled', text(a['evidence']))
             else:
                 freeze(q, text(a['evidence']), now)
+        if s['schema'] == 3:
+            retire_monitors(s)
         s['events'].append(dict(cancel=text(a['evidence']), monitor=s['monitor']))
         s.update(phase='cancelled', monitor=None, main_files={})
     elif action == 'close':
-        check(not s['pending'] and not s['monitor'] and s['phase'] in {'summary', 'cancelled'},
+        check(not s['pending'] and not s['monitor'] and not s.get('retiring') and not s.get('monitor_candidate') and s['phase'] in {'summary', 'cancelled'},
               'close requires a finished task with no active work')
         if 'progress' in s and s['phase'] != 'cancelled':
             unresolved(s)
@@ -1912,7 +2701,7 @@ def change(root, s, a, now):
         update_request(root, s, a, now)
 
 
-PROGRESS_ACTIONS = {'phase', 'request', 'authorize-batch', 'dispatched', 'ack', 'add-files', 'protect',
+PROGRESS_ACTIONS = {'reopen-units', 'next-unit', 'execution-launched', 'report-only', 'phase', 'request', 'authorize-batch', 'dispatched', 'ack', 'add-files', 'protect',
                     'task-complete', 'sync-progress', 'resume', 'close'}
 
 
@@ -1934,7 +2723,7 @@ def document(s, a):
         s['events'][-1]['defer_progress'] = True
         return None
     if pending:
-        check(a['action'] in {'sync-progress', 'resume'} or
+        check(a['action'] in {'sync-progress', 'resume', 'reopen-units'} or
               (a['action'] == 'phase' and text(a.get('reopen_ref'))), 'progress pending; reconcile before continuing')
         if a['action'] == 'resume':
             check_decisions(s)
@@ -1946,7 +2735,8 @@ def document(s, a):
 def preflight(root, task, session, a):
     action = a['action']
     original = {'phase', 'request', 'authorize-batch', 'checkpoint', 'progress', 'finish', 'exit',
-                'resume', 'archive-cancelled', 'archive-unstarted'}
+                'resume', 'archive-cancelled', 'archive-unstarted', 'archive-no-launch', 'archive-uncertain',
+                'seal-report', 'archive-report', 'redeliver'}
     if action not in original | PROGRESS_ACTIONS:
         return None
     s = read_state(task)
@@ -1969,7 +2759,7 @@ def preflight(root, task, session, a):
             current(s, boot, now)
             doc = document(s, a)
             change(root, s, a, now)
-            if action == 'phase' and doc and doc.target is not None:
+            if action in {'phase', 'reopen-units'} and doc and doc.target is not None:
                 # Only a real rollback may supersede a pending projection. Even
                 # with a reopen reference, a forward transition must not pass.
                 lost = s['progress']['invalidated']
@@ -2023,6 +2813,19 @@ def pending(a):
             unique(q[k])
             view[k] = q[k]
     view.update(files=list(q['files'].keys()), frozen=bool(q.get('frozen')))
+    if s['schema'] == 3:
+        for key in ('ack_revision', 'execution_task_id', 'report_task_id', 'interaction_sha256', 'purpose'):
+            if key in q:
+                view[key] = scalar(q[key])
+        view['report_only'] = bool(q.get('sealed'))
+        grant = (q.get('batch') or q).get('grant')
+        if grant:
+            view['grant'] = {k: scalar(grant[k]) for k in ('scope', 'review', 'launcher', 'expires')}
+            boot, now = clock()
+            view['grant']['active'] = bool(boot == s['boot_id'] and s['updated'] <= now < min(grant['expires'], q['deadline'])
+                                           and s['monitor'] and s['monitor'].get('ready') and now < s['monitor']['expires']
+                                           and not s['monitor_hold'] and not s['monitor_candidate']
+                                           and not view['frozen'] and not view['report_only'] and q.get('execution_task_id'))
     if 'batch' in q:
         b = q['batch']
         view['batch'] = dict(batch_budget=positive(b['batch_budget']), host_timeout=positive(b['host_timeout']),
@@ -2034,8 +2837,43 @@ def pending(a):
     return dict(result, pending=view)
 
 
+def wait_ready(a):
+    rid = segment(a['request_id'])
+    task = directory(a['task_dir'])
+    required = {'task_dir', 'request_id', 'session_id', 'phase', 'generation', 'agent_id', 'ack_revision'}
+    until = time.monotonic() + 30
+    while True:
+        s = read_state(task)
+        check(s['schema'] == 3, 'wait-ready requires a committed v3 ACK')
+        registered(directory(s['data_root']), s)
+        boot, now = clock()
+        current(s, boot, now)
+        live(s, now)
+        q = s['pending'][rid]
+        key = 'batch_sha256' if 'batch' in q else 'interaction_sha256'
+        fields(a, required | {key})
+        check(q['acked'] and q['role'] == RUNNER and q['mode'] == 'work' and not q.get('frozen')
+              and not q.get('sealed') and not s['monitor_candidate'] and now < q['deadline']
+              and s['session_id'] == a['session_id'] and s['phase'] == a['phase'] and s['roles'][RUNNER] == a['agent_id']
+              and digest({k: q[k] for k in required - {'request_id', 'task_dir'} | {key}}) ==
+              digest({k: v for k, v in a.items() if k not in ('request_id', 'task_dir')}), 'stale ACK notification')
+        if q.get('execution_task_id'):
+            result = pending(dict(task_dir=str(task), request_id=rid))
+            check(result['revision'] == s['revision'] and result['pending']['grant']['active'], 'request changed')
+            return result
+        remaining = min(until - time.monotonic(), q['deadline'] - now)
+        check(remaining > 0, 'execution round registration timed out')
+        time.sleep(min(0.1, remaining))
+
+
 def apply(a):
     action = text(a['action'])
+    # Never ignore a requested protocol, launcher or imported authorization.
+    # Check before creating even the data root for an invalid init.
+    if action == 'init':
+        fields(a, COMMON | {'workspace'})
+    check(not {'version', 'schema', 'launcher', 'broker', 'grant', 'authority', 'scope_entry', 'exec_profile',
+               'approval_scope', 'monitor_hold', 'monitor_candidate'}.intersection(a), 'unsupported protocol selector')
     check('privilege' not in a or action == 'authorize-batch', 'unexpected privilege request')
     if action == 'candidates':
         base = path(a['base_dir'], True)
@@ -2061,12 +2899,29 @@ def apply(a):
             except (Invalid, OSError, UnicodeError):
                 s['progress_status'] = 'conflict'
             try:
+                if s['schema'] == 3:
+                    changes, targets = drift(s)
+                    s['drift'] = dict(files=dict(list(changes.items())[:100]), total=len(changes), targets=targets,
+                                      retained=[u['id'] for u in s['progress']['units'] if u['id'] not in targets])
                 check_decisions(s)
             except (Invalid, OSError, ValueError, KeyError):
                 s['progress_status'] = 'invalid-evidence'
         return s
     session, root = text(a['session_id']), store()
     check(type(a['expected_revision']) is int, 'expected integer revision')
+    if action == 'ack':
+        # A lost commit response may be retried with the original revision. It
+        # can only read the previously committed tuple, never refresh a timer.
+        with lock(root, shared=True):
+            s = read_state(task)
+            q = s['pending'].get(a.get('request_id'))
+            if s['schema'] == 3 and q and 'ack_revision' in q:
+                registered(root, s)
+                boot, now = clock()
+                current(s, boot, now)
+                check(session == s['session_id'] and a['expected_revision'] in (s['revision'], q['ack_revision'] - 1)
+                      and runner_action(s, a['request_id'], q, a, now), 'stale ACK retry')
+                return s
     prepared = preflight(root, task, session, a)
     with lock(root, create=action == 'init'):
         boot, now = clock()
@@ -2077,9 +2932,13 @@ def apply(a):
         else:
             s = read_state(task)
             registered(root, s)
+            if s['schema'] != 3:
+                check(not {'purpose', 'diagnostic', 'window', 'ack_revision', 'execution_task_id', 'report_task_id',
+                           'interaction_sha256', 'issues', 'coverage', 'owners', 'resolutions', 'overlap_evidence',
+                           'deadline_epoch'}.intersection(a), 'ordinary v3 fields on a legacy task')
             check(a['expected_revision'] == s['revision'], 'stale revision; reconcile before retrying')
             check(s['phase'] != 'closed' and (s['phase'] != 'cancelled'
-                  or action in {'exit', 'launched', 'close', 'archive-cancelled'}), 'task closed or cancelled')
+                  or action in {'exit', 'launched', 'close', 'archive-cancelled', 'monitor-exited'}), 'task closed or cancelled')
             if prepared:
                 before, checked_boot, checked_at, proposal, markers, doc = prepared
                 check(boot == checked_boot and now >= checked_at and digest(s) == before,
@@ -2092,6 +2951,9 @@ def apply(a):
                           'new session already registered')
                 if action == 'checkpoint':
                     check(now < proposal['pending'][a['request_id']]['deadline'], 'checkpoint expired')
+                if s['schema'] == 3:
+                    if commit_guard(s, proposal, a, now):
+                        return s
                 s = proposal
             elif action in {'resume', 'archive-cancelled'}:
                 previous = indexes(root, s)[0]
@@ -2157,6 +3019,10 @@ def edit(e):
         check(s['session_id'] == session and s['phase'] not in END, 'not the active session')
         boot, now = clock()
         current(s, boot, now)
+        if s['schema'] == 3:
+            check(not s['monitor_hold'] and not any(q.get('frozen') for q in s['pending'].values()), 'writes on hold')
+            if s['phase'] in WORK:
+                live(s, now)
         if main:
             role, rid, files = 'main', '', s['main_files']
         else:
@@ -2170,6 +3036,15 @@ def edit(e):
                   and q['generation'] == s['generations'][role] and q['phase'] == s['phase']
                   and not s['route_checks'], 'read-only or stale request')
             files = q['files']
+            if s['schema'] == 3:
+                check(now < q['deadline'], 'write window expired')
+                if role == RUNNER:
+                    check(q.get('execution_task_id') and type(q['ack_revision']) is int and e['tool_name'] == 'Write'
+                          and (not q.get('sealed') or q.get('report_task_id')) and not path(q['report']).exists(),
+                          'no active report delivery or report already exists')
+                    if 'batch' in q:
+                        _, witness = control(s, rid, q, 'witnesses')
+                        check(witness and witness['observed_at'] <= now, 'missing supervised terminal')
             if role == DEV:
                 # A new alias from a frozen path can also expose an allowed source file.
                 for protected, fingerprint in s['frozen_tests']['files'].items():
@@ -2186,7 +3061,8 @@ def edit(e):
 def main():
     command = sys.argv[1] if len(sys.argv) == 2 else None
     try:
-        handler = {'observe': observe, 'apply': apply, 'pending': pending, 'hook': edit}[command]
+        handler = wait_ready if sys.argv[1:] == ['pending', '--wait-ready'] else {
+            'observe': observe, 'apply': apply, 'pending': pending, 'hook': edit}[command]
         result = handler(json.load(sys.stdin, object_pairs_hook=unique_fields))
         if result is not None:
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))

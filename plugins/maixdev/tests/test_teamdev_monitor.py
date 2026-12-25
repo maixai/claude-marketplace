@@ -102,6 +102,82 @@ class WatchTests(unittest.TestCase):
             self.assertEqual(self.tick(899), [])
             self.assertEqual(self.tick(900), [('no-progress', 'r1')])
 
+    def v3(self):
+        self.state.update(schema=3, progress={'version': 1}, monitor_candidate=None, monitor_hold=None,
+                          monitor=dict(ready=True, generation=3, started=0, ready_deadline=30, expires=1000))
+        request = self.state['pending']['r1']
+        request.update(deadline_epoch=2, alert_level=0)
+        return request
+
+    def handover(self, generation, now):
+        candidate = dict(ready=False, generation=generation, started=now, ready_deadline=now + 30)
+        self.state['monitor_candidate'] = candidate
+        incoming = monitor.Watch(generation, 'boot', now, 1800)
+        self.assertEqual(incoming.check(self.state, now), [])
+        self.assertFalse(incoming.done)
+        self.state.update(monitor=dict(candidate, ready=True, expires=now + 1200),
+                          monitor_generation=generation, monitor_candidate=None)
+        self.assertEqual(self.tick(now), [])
+        self.assertTrue(self.watch.done)
+        self.watch = incoming
+
+    def test_alert_epoch_survives_two_handovers(self):
+        request = self.v3()
+        initial, = self.watch.check(self.state, 120)
+        self.assertEqual(initial['event_id'], 'r1:2:no-ack:1')
+        self.assertEqual(self.watch.check(self.state, 121), [initial])
+        request['alert_level'] = 1
+        self.handover(4, 165)
+        self.assertEqual(self.tick(179), [])
+        reminder, = self.watch.check(self.state, 180)
+        self.assertEqual((reminder['event_id'], reminder['level']), ('r1:2:no-ack:2', 2))
+        request['alert_level'] = 2
+        self.handover(5, 210)
+        self.assertEqual(self.tick(239), [])
+        terminal, = self.watch.check(self.state, 240)
+        self.assertEqual((terminal['event_id'], terminal['event']), ('r1:2:no-ack:3', 'unhandled'))
+        self.assertTrue(self.watch.done)
+
+    def test_delayed_poll_skips_lower_levels_and_retries_across_generations(self):
+        request = self.v3()
+        first, = self.watch.check(self.state, 185)
+        self.assertEqual(first['level'], 2)
+        self.handover(4, 190)
+        retry, = self.watch.check(self.state, 191)
+        self.assertEqual(retry['event_id'], first['event_id'])
+        request.update(frozen='revoked', stop_deadline=195, deadline_epoch=3, alert_level=0)
+        event, = self.watch.check(self.state, 195)
+        self.assertEqual(event['event_id'], 'r1:3:exit-unverified:1')
+        request.update(alert_level=True)
+        with self.assertRaises(ValueError):
+            self.tick(196)
+
+    def test_expired_candidate_and_expired_active_never_emit_business_alerts(self):
+        self.v3()
+        self.state['monitor_candidate'] = dict(ready=False, generation=4, started=110, ready_deadline=140)
+        candidate = monitor.Watch(4, 'boot', 111, 1800)
+        self.assertEqual(candidate.check(self.state, 120), [])
+        with self.assertRaises(ValueError):
+            candidate.check(self.state, 140)
+        self.assertEqual(self.tick(140), [('no-ack', 'r1')])
+        self.assertEqual(self.tick(1000), [('expired', None)])
+        self.assertTrue(self.watch.done)
+
+    def test_v3_loader_requires_v3_control_fields(self):
+        self.v3()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / '.runtime/state.json'
+            path.parent.mkdir()
+            for version in (3, 2, 1, 3.0):
+                state = dict(self.state, task_dir=temp, schema=version)
+                checksum = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+                path.write_text(json.dumps(dict(state, checksum=checksum)))
+                if type(version) is int and version == 3:
+                    self.assertEqual(monitor.load(Path(temp)), state)
+                else:
+                    with self.assertRaises(ValueError):
+                        monitor.load(Path(temp))
+
     def test_command_rejects_links_and_emits_no_raw_data(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / '.runtime/state.json'

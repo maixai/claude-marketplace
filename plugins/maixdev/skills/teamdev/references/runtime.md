@@ -113,9 +113,10 @@ final → code-review（仅用户同意）→ summary；不审则 final → summ
 ```
 
 1. `request` 预登记 `request_id, role, step, mode, input_id`。`mode=ready` 仅首次只读准备；`mode=work` 须已有绑定且另传 `files`，只读工作传空数组。预登记 `dispatched=null`，`deadline` 用有限最大值占位，不启动接单计时。除三名架构 Reviewer 可各有一个并发请求外，同一时刻只开一个请求。
-2. 没有有效监测时按下节启动并确认。最后一步 `dispatched` 加 `request_id`，随后立即实际派发。拿到真实宿主本轮执行 ID 后 `launched` 加 `request_id, task_id`。核对启动结果与宿主任务通知的 `task-id`；若复唤只返回 `resumedAgentId`，只有已核实该宿主对该后台角色复用同一任务 ID、本轮确实恢复了该绑定且无旧执行时，才可沿用已证实的映射。不得猜测、用显示名替代或跨会话套用。无法建立映射就明确阻塞，不无限等待；无写入的准备轮可在收齐真实终态及 ID 后补登记。未派发的意图可 `withdraw` 加 `request_id, evidence`，已派发不得撤单重放。
+2. 没有有效监测时按下节启动并确认。最后一步 `dispatched` 加 `request_id`，随后立即实际派发。拿到真实宿主本轮执行 ID 后 `launched` 加 `request_id, task_id`。首次 `Agent` 按启动结果核对。用 `SendMessage` 复唤时，先按[投递核对](coordination.md#sendmessage-投递核对)确认 `success=true`、`resumedAgentId` 匹配且确实启动了本轮，失败、排队或不明均不能据此 `launched`。没有单独的宿主任务 ID 时，只有已核实该宿主对该后台角色复用同一任务 ID 且无旧执行，才可沿用已证实的映射。终态按 `task-id` 和本次成功调用的 `tool-use-id` 对账；后者不代替 `task_id`，也不是新增的 `apply` 字段。不得猜测、用显示名替代或跨会话套用。无法建立映射就明确阻塞，不无限等待；无写入的准备轮可在收齐真实终态及 ID 后补登记。未派发的意图可 `withdraw` 加 `request_id, evidence`，已派发不得撤单重放。
 3. **消息公共字段**：`request_id, role, generation, agent_id, input_id, evidence`，其中 `generation` 取 `pending[request_id].generation`，`agent_id` 核对宿主真实来源，`evidence` 为本次新事实的脱敏引用。首次就绪核对启动结果、观察与返回后执行 `bind` 加消息公共字段，就绪请求到此结束。之后新建 `work` 请求，重复步骤 1、2，向已绑定 ID 派发。
 4. 正式接单、进展分别 `ack`、`progress` 加消息公共字段。真实 `ack` 登记前不得写入或运行命令。仅 `SendMessage` 中经 Main 核实的新事实可算进展，重复不顺延。正式请求通过 `finish` 加消息公共字段、`outcome`（`complete`、`blocked` 或 `need-info`）和下述退出字段结案并撤权。结果先到可直接核实结案；`complete` 表示交接完成，不代替业务通过。对照 `history` 忽略迟到通知。
+   v2 Runner 的 `ack` 只提交一次。收到原 ACK 消息并核实接单短轮已结束，Main 以最新 `revision` 提交，再按[交接协议](coordination.md#runner-的交接边界)回读、发送 `ACK_COMMITTED`。它是对原请求的通知，不是 `apply` 动作，不新增 `launched`、`progress` 或批准。发送通知仍须核对投递结果，已登记 `ack` 不证明这条通知已送达。提交结果不明时先查 `pending` 和 `history`，不重放。不要用短轮终态提交 `finish`。
 5. **退出字段**：`task_id` 必须匹配本轮宿主 ID，`terminal` 和 `side_effects` 分别引用已核实的终态及现场、副作用检查。含授权命令时另按版本提供执行与回收证明；直通时加 `peer_exit` 引用另一端的终态。不能把停止请求或超时写成终态。
 
 特殊请求：

@@ -361,7 +361,7 @@ def fingerprint(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-class BatchTest(TaskFixture):
+class BatchFixture(TaskFixture):
     def setUp(self):
         super().setUp()
         self.folder = self.receipt.parent
@@ -408,8 +408,8 @@ class BatchTest(TaskFixture):
     def batch(self):
         return json.loads(self.intent.read_text())
 
-    def launch(self, inject=""):
-        cmd = self.cli()
+    def launch(self, inject="", action='run-batch'):
+        cmd = self.cli(action)
         if inject:
             code = ("import importlib.util,os,sys,time; sys.argv.pop(0); "
                     "s=importlib.util.spec_from_file_location('runner',sys.argv[0]); "
@@ -432,6 +432,8 @@ class BatchTest(TaskFixture):
         self.state["revision"] += 1
         self.save()
 
+
+class BatchTest(BatchFixture):
     def test_reject_batch_publishes_only_a_terminal_receipt_once(self):
         before = self.state_file.read_bytes()
         proc = subprocess.Popen(self.cli("reject-batch"), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -999,6 +1001,386 @@ r.Output.publish = replace
                     self.assertLess(self.record()["exit_code"], 0)
                 self.assertLess(self.batch()["finished_at"] - self.batch()["started_at"], 2)
                 self.folder.rename(self.folder.with_name(str(n)))
+
+
+class OrdinaryBatchTest(BatchFixture):
+    def setUp(self):
+        super().setUp()
+        spec = importlib.util.spec_from_file_location('runner', RUNNER)
+        self.runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.runner)
+        self.policy = self.runner.local_module('authority')
+        self.home = self.work / 'private home'
+        self.home.mkdir(mode=0o700)
+        # Keep the complete local input set separate from control and evidence.
+        self.work = self.work / 'flat fixture'
+        self.work.mkdir(mode=0o700)
+        self.marker = self.work / 'marker'
+        self.source = self.source.rename(self.work / 'asset.opaque')
+        self.state.update(workspace=str(self.work), workspace_identity=identity(self.work))
+        self.first['cwd'] = str(self.work)
+        self.plan.update(dirs={str(self.work): identity(self.work)}, files={str(self.source): fingerprint(self.source)})
+        self.script = self.work / 'reviewed script.py'
+        self.attempt, self.witness = [self.state_file.parent / name / 'r1.json'
+                                      for name in ('attempts', 'witnesses')]
+        for path in (self.attempt, self.witness):
+            path.parent.mkdir(mode=0o700)
+        self.state.update(schema=3, approval='ordinary', progress=dict(version=1, plan_sha256='approved'),
+                          monitor_generation=1, monitor_candidate=None, monitor_hold=None,
+                          authority=dict(mandatory={}, issues={}, inspected={}, reservations={}, diagnostics={}),
+                          monitor=dict(ready=True, expires=time.monotonic() + 1710))
+        for path in list(self.data.iterdir()):
+            owner = dict(json.loads(path.read_text()), schema=3, workspace=str(self.work))
+            if path.name.startswith('workspace-'):
+                path = path.rename(self.data / f'workspace-{digest(str(self.work))}.json')
+            path.write_text(json.dumps(owner))
+        self.spec.update(version=3, commands=[self.first], checks=['one'])
+        self.plan['checks'] = [self.check]
+        self.pending.update(execution_task_id='work', ack_revision=8, purpose='formal', deadline_epoch=2,
+                            alert_level=0, checks=['one'], window=dict(preflight=600, report=600,
+                                                                      interaction=0, margin=30))
+        self.first['argv'] = [self.runner.SYSTEM_PYTHON, '-I', '-B', str(self.script)]
+        self.prepare("from pathlib import Path; Path('marker').open('a').write('1')")
+
+    def prepare(self, script):
+        self.script.write_text(script)
+        self.plan['files'][str(self.script)] = fingerprint(self.script)
+        for cmd in self.spec['commands']:
+            cmd['exec_profile'] = self.runner.ordinary_profile(cmd['argv'], str(self.home))
+        self.bind_commands()
+
+    def bind_commands(self):
+        self.plan['conditions'] = self.policy.ordinary_conditions(self.plan['checks'], self.spec['commands'])
+        ledger = self.state['authority']
+        ledger['mandatory']['U01:verify'] = self.policy.coverage(self.plan)
+        ledger['scope'] = self.policy.scope(self.state)
+        ledger['reservations'].clear()
+        now = time.monotonic()
+        self.policy.authorize(self.state, self.pending, 'r1', self.spec, now)
+        self.policy.admit(self.state, self.pending, now, 'dispatch')
+        self.pending.update(execution_time=now, deadline=now + 600, launch_deadline=now + 600)
+        self.register()
+
+    def test_minimal_environment_and_terminal_inventory(self):
+        bait = self.work.parent / 'unapproved'
+        bait.mkdir()
+        (bait / 'bait').touch()
+        self.prepare("import os,json; from pathlib import Path; "
+                     "Path('bait-accessed').touch() if (Path.home() / 'bait').exists() else None; "
+                     "Path('marker').write_text(json.dumps(dict(os.environ)))")
+        env = dict(os.environ, HOME=str(bait), PATH=str(bait), HTTPS_PROXY='PRIVATE_SENTINEL',
+                   SUDO_UID='12345', PYTHONSTARTUP='/unapproved', USER_TOKEN='PRIVATE_SENTINEL')
+        result = subprocess.run(self.cli(), env=env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(json.loads(self.marker.read_text()), self.first['exec_profile']['env'])
+        self.assertFalse((self.work / 'bait-accessed').exists())
+        attempt, witness = [json.loads(path.read_text()) for path in (self.attempt, self.witness)]
+        self.assertEqual(attempt['executor'], self.batch()['executor'])
+        self.assertLessEqual(attempt['attempted_at'], self.batch()['started_at'])
+        self.assertLessEqual(self.batch()['finished_at'], witness['observed_at'])
+        self.assertEqual(witness['inventory'], {p.name: fingerprint(p) for p in self.folder.iterdir()})
+        self.assertEqual(witness['batch_sha256'], self.batch_hash)
+        self.assertEqual((self.batch()['version'], self.record()['version']), (2, 2))
+        for path in (self.witness, self.attempt):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn('PRIVATE_SENTINEL', path.read_text())
+        self.state['monitor_hold'] = {'boundary': None}
+        self.state['authority']['reservations'].clear()
+        self.script.unlink()
+        self.save()
+        self.assertEqual(self.invoke('results', 'c1', '0', '1').returncode, 0)
+        self.assertEqual(self.invoke().returncode, 2)
+
+    def test_entry_rejects_mixed_versions_or_missing_round(self):
+        for obj, key, value in [(self.state, 'schema', 2), (self.spec, 'version', 2),
+                                (self.pending, 'ack_revision', True), (self.pending, 'execution_task_id', None),
+                                (self.pending, 'acked', False), (self.pending, 'deadline', time.monotonic()),
+                                (self.state, 'monitor_hold', {'boundary': None}),
+                                (self.state, 'monitor_candidate', {'generation': 2}),
+                                (self.state['monitor'], 'expires', time.monotonic() + 240),
+                                (self.spec['grant'], 'launcher', 'broker')]:
+            with self.subTest(key=key):
+                original, obj[key] = obj[key], value
+                self.register()
+                self.assertEqual(self.invoke().returncode, 2)
+                self.assertFalse(self.attempt.exists() or self.marker.exists())
+                obj[key] = original
+        self.spec['privilege'] = {'mode': 'root'}
+        self.register()
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertFalse(self.attempt.exists() or self.marker.exists())
+
+    def config_entry(self, listed):
+        config = self.work / 'settings.ini'
+        config.write_text('reviewed')
+        if listed:
+            self.plan['files'][str(config)] = fingerprint(config)
+        self.prepare("from pathlib import Path; Path('marker').write_text(Path('settings.ini').read_text())")
+        return config
+
+    def test_path_arguments_are_limited_to_the_reviewed_directory(self):
+        outside = self.work.parent / 'external.ini'
+        outside.write_text('original')
+        base = self.first['argv']
+        for extra in ([str(outside)], ['../external.ini'], ['--config=' + str(outside)], ['@external.ini'],
+                      [str(self.work) + '/./asset.opaque'], ['a', 'b', 'c'], ['a', str(self.source)],
+                      ['x' * 17], ['--config', 'init']):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.runner.ordinary_profile([*base, *extra], str(self.home))
+        self.assertFalse(self.marker.exists() or self.attempt.exists())
+
+    def test_external_config_rejected_even_with_matching_legacy_argument_digest(self):
+        outside = self.work.parent / 'external.ini'
+        outside.write_text('original')
+        self.prepare("import sys; from pathlib import Path; Path('marker').write_text(Path(sys.argv[1]).read_text())")
+        # Simulate a previously accepted unchecked argument, not a stale batch hash.
+        self.first['argv'].append(str(outside))
+        self.first['exec_profile']['argv_sha256'] = digest(self.first['argv'])
+        self.bind_commands()
+        outside.write_text('changed after ACK')
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertTrue(self.attempt.exists())
+        self.assertFalse(self.marker.exists() or self.intent.exists())
+
+    def test_plan_bound_absolute_argument_can_run(self):
+        self.first['argv'].append(str(self.source))
+        self.prepare("import sys; from pathlib import Path; Path('marker').write_bytes(Path(sys.argv[1]).read_bytes())")
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.marker.read_bytes(), b'version 1')
+        self.assertTrue(self.witness.exists())
+
+    def test_complete_local_inventory_allows_business_output_and_witness(self):
+        self.config_entry(True)
+        self.runner.validate_profile(self.first, self.plan['files'])
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.marker.read_text(), 'reviewed')
+        self.assertEqual(self.batch()['status'], 'finished')
+        self.assertTrue(self.witness.is_file())
+
+    def test_unlisted_configuration_is_not_an_implicit_input(self):
+        with mock.patch.object(self.runner, 'regular', wraps=self.runner.regular) as reads:
+            self.config_entry(False)
+            with self.assertRaises(ValueError):
+                self.runner.validate_profile(self.first, self.plan['files'])
+            self.assertNotIn('settings.ini', [call.args[1] for call in reads.call_args_list])
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertTrue(self.attempt.exists())
+        self.assertFalse(self.marker.exists() or self.intent.exists())
+
+    def test_unlisted_config_drift_after_ack_never_launches(self):
+        config = self.config_entry(False)
+        config.write_text('not reviewed')
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertFalse(self.marker.exists() or self.intent.exists())
+
+    def test_only_listed_config_changes_after_ack_never_launches(self):
+        config = self.config_entry(True)
+        config.write_text('modified')
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertFalse(self.marker.exists() or self.intent.exists())
+
+    def test_missing_replaced_or_aliased_local_entry_is_refused(self):
+        config = self.config_entry(True)
+        config.unlink()
+        with self.assertRaises(ValueError):
+            self.runner.validate_profile(self.first, self.plan['files'])
+        config.write_text('reviewed')
+        with self.assertRaises(ValueError):
+            self.runner.validate_profile(self.first, self.plan['files'])
+        config.unlink()
+        config.symlink_to(self.source)
+        with self.assertRaises(ValueError):
+            self.runner.validate_profile(self.first)
+        config.unlink()
+        config.mkdir()
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertFalse(self.marker.exists() or self.intent.exists())
+
+    def append_members(self, target):
+        self.first['argv'].append('init')
+        for name in ('a', 'b'):
+            argv = self.first['argv'][:-1] + [name]
+            self.spec['commands'].append(dict(self.first, id=name, argv=argv, requires=['c1']))
+            self.spec['checks'].append(name)
+            self.plan['checks'].append(dict(self.check, id=name, command=name))
+        self.pending['checks'] = self.spec['checks']
+        self.spec.update(batch_budget=15, host_timeout=80)
+        self.prepare(f"import sys\nwith open({target!r}, 'a') as stream: stream.write(sys.argv[1])\n")
+
+    def test_intermediate_output_cannot_become_an_unreviewed_input(self):
+        self.append_members('counter')
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertEqual((self.work / 'counter').read_text(), 'init')
+        self.assertEqual([m['status'] for m in self.batch()['members']], ['exited', 'not_run', 'not_run'])
+
+    def test_separate_output_allows_three_members_in_order(self):
+        self.append_members('../counter')
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual((self.work.parent / 'counter').read_text(), 'initab')
+        self.assertTrue(self.witness.exists())
+
+    def test_new_local_input_at_worker_barrier_blocks_release(self):
+        hook = f'''
+original = r.await_worker
+def inject(*args):
+    original(*args)
+    r.Path({str(self.work / 'ambient.ini')!r}).write_text('late')
+r.await_worker = inject
+'''
+        proc = self.launch('exec(' + repr(hook) + ')')
+        self.assertEqual(proc.wait(timeout=6), 2)
+        self.assertFalse(self.marker.exists())
+        self.assertTrue(self.record()['group_empty'])
+
+    def test_drift_after_ack_consumes_attempt_before_rejection(self):
+        self.source.write_bytes(b'changed')
+        self.assertEqual(self.invoke('reject-batch').returncode, 2)
+        self.assertEqual(json.loads(self.attempt.read_text())['action'], 'reject-batch')
+        self.source.write_bytes(b'version 1')
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertFalse(self.intent.exists() or self.marker.exists() or self.witness.exists())
+
+    def test_competing_actions_consume_one_attempt(self):
+        procs = [subprocess.Popen(self.cli(action), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                 for action in ('run-batch', 'reject-batch')]
+        for proc in procs:
+            self.addCleanup(proc.communicate, timeout=8)
+        run, reject = [p.wait(timeout=8) for p in procs]
+        self.assertCountEqual([run, reject], [0, 2])
+        self.assertEqual(self.marker.exists(), run == 0)
+        self.assertEqual(json.loads(self.attempt.read_text())['executor']['pid'], procs[int(run != 0)].pid)
+        self.assertEqual(json.loads(self.witness.read_text())['inventory']['.batch.json'], fingerprint(self.intent))
+        self.assertEqual(self.invoke().returncode, 2)
+        if not run:
+            self.assertEqual(self.marker.read_text(), '1')
+
+    def test_injected_worker_environment_keeps_gate_closed(self):
+        inject = '''
+original = r.subprocess.Popen
+def replaced(*args, **kwargs):
+    kwargs['env']['HOME'] = '/unapproved'
+    return original(*args, **kwargs)
+r.subprocess.Popen = replaced
+'''
+        proc = self.launch('exec(' + repr(inject) + ')')
+        self.assertEqual(proc.wait(timeout=6), 2)
+        self.assertTrue(self.record()['group_empty'])
+        self.assertFalse(self.marker.exists())
+
+    def test_script_replaced_at_gate_never_runs(self):
+        hook = f'''
+original = r.await_worker
+def replace(*args):
+    original(*args)
+    script = r.Path({str(self.script)!r})
+    script.rename(script.with_suffix('.old'))
+    script.write_text({WRITE!r})
+r.await_worker = replace
+'''
+        proc = self.launch('exec(' + repr(hook) + ')')
+        self.assertEqual(proc.wait(timeout=6), 2)
+        self.assertTrue(self.record()['group_empty'])
+        self.assertFalse(self.marker.exists())
+
+    def test_hold_stops_running_member_without_witness(self):
+        self.prepare(WAIT)
+        proc = self.launch()
+        self.wait_for(proc, self.marker.exists)
+        self.state.update(monitor_hold={'boundary': None}, revision=10)
+        self.save()
+        self.assertEqual(proc.wait(timeout=6), 2)
+        self.assertEqual(self.record()['status'], 'revoked')
+        self.assertTrue(self.record()['group_empty'])
+        self.assertFalse(self.witness.exists())
+
+    def test_cancel_after_input_drift_uses_original_executor(self):
+        self.prepare(WAIT)
+        proc = self.launch()
+        self.wait_for(proc, self.marker.exists)
+        folder = os.open(self.folder, os.O_DIRECTORY)
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX)
+            proc.send_signal(signal.SIGSTOP)
+        finally:
+            os.close(folder)
+        try:
+            self.script.unlink()
+            self.state['authority']['reservations'].clear()
+            self.revoke()
+            self.assertEqual(self.invoke('cancel-batch').returncode, 0)
+            self.assertTrue(self.batch()['cancel_requested'])
+        finally:
+            proc.send_signal(signal.SIGCONT)
+        self.assertEqual(proc.wait(timeout=6), 2)
+        self.assertTrue(self.record()['group_empty'])
+        self.assertEqual(self.record()['status'], 'cancelled')
+        self.assertFalse(self.witness.exists())
+
+    def test_monitor_expires_between_terminal_sync_and_witness(self):
+        inject = '''
+previous = r.Batch.witness
+def expire(batch):
+    assert batch.record['status'] == 'finished'
+    r.time.monotonic = lambda: batch.state['monitor']['expires']
+    previous(batch)
+r.Batch.witness = expire
+'''
+        proc = self.launch('exec(' + repr(inject) + ')')
+        self.assertNotEqual(proc.wait(timeout=6), 0)
+        self.assertEqual(self.batch()['status'], 'finished')
+        self.assertFalse(self.witness.exists())
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertEqual(self.marker.read_text(), '1')
+
+    def test_revocation_during_preflight_does_not_erase_attempt(self):
+        paused = self.work.parent / 'paused'
+        hook = f'''
+original = r.validate_commands
+def pause(*args):
+    r.Path({str(paused)!r}).touch()
+    time.sleep(.5)
+    return original(*args)
+r.validate_commands = pause
+'''
+        proc = self.launch('exec(' + repr(hook) + ')')
+        self.wait_for(proc, paused.exists)
+        self.assertTrue(self.attempt.exists())
+        root = os.open(self.data, os.O_DIRECTORY)
+        try:
+            fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.revoke()
+        finally:
+            os.close(root)
+        self.assertNotEqual(proc.wait(timeout=6), 0)
+        self.assertFalse(self.intent.exists() or self.marker.exists() or self.witness.exists())
+        self.assertTrue(self.attempt.exists())
+
+    def test_failed_rejection_does_not_allow_second_action(self):
+        inject = "from unittest.mock import Mock; r.Batch.save=Mock(side_effect=OSError('no space'))"
+        proc = self.launch(inject, 'reject-batch')
+        self.assertNotEqual(proc.wait(timeout=6), 0)
+        self.assertEqual(json.loads(self.attempt.read_text())['action'], 'reject-batch')
+        self.assertFalse(self.intent.exists() or self.witness.exists())
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertFalse(self.marker.exists())
+
+    def test_revoke_before_attempt(self):
+        self.revoke()
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertEqual(self.invoke('reject-batch').returncode, 2)
+        self.assertFalse(self.attempt.exists() or self.marker.exists() or self.intent.exists())
+
+    def test_reject_path_and_interpreter_substitution(self):
+        alias = self.work / 'alias.py'
+        alias.symlink_to(self.script)
+        argv = self.first['argv']
+        for invalid in (['python3', *argv[1:]], ['/usr/bin/sh', str(self.script)],
+                        [argv[0], '-c', WRITE], [*argv[:3], str(alias)], [str(self.script)]):
+            with self.subTest(invalid=invalid), self.assertRaises((OSError, ValueError)):
+                self.runner.ordinary_profile(invalid, str(self.home))
+        self.first['exec_profile']['env']['HTTP_PROXY'] = 'unregistered'
+        with self.assertRaises(ValueError):
+            self.runner.validate_profile(self.first)
 
 
 if __name__ == "__main__":

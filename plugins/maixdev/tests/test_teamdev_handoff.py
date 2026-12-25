@@ -28,6 +28,36 @@ runtime = module('runtime')
 monitor = module('monitor')
 
 
+class SendMessageGuideTests(unittest.TestCase):
+    """Check the shared prompt contract, not live delivery by Claude Code."""
+
+    def setUp(self):
+        skill = ROOT.parents[1] / 'skills/teamdev'
+        self.entry = (skill / 'SKILL.md').read_text()
+        self.runtime = (skill / 'references/runtime.md').read_text()
+        text = (skill / 'references/coordination.md').read_text()
+        self.delivery = text.split('## SendMessage 投递核对', 1)[-1].split('\n## ', 1)[0]
+
+    def test_local_message_examples_omit_session_only_options(self):
+        self.assertIn('coordination.md#sendmessage-投递核对', self.entry)
+        self.assertIn('不传 `notify_when_idle`', self.entry)
+        self.assertIn('省略 `notify_when_idle`', self.delivery)
+        examples = [json.loads(block.split('\n```', 1)[0])
+                    for block in self.delivery.split('```json\n')[1:]]
+        self.assertEqual({item['to'] for item in examples}, {'<原角色 ID>', 'main'})
+        for item in examples:
+            self.assertTrue({'to', 'message'} <= item.keys() <= {'to', 'message', 'summary'})
+            self.assertTrue(item['message'].strip())
+
+    def test_failed_delivery_and_old_completion_cannot_advance_a_round(self):
+        self.assertIn('coordination.md#sendmessage-投递核对', self.runtime)
+        self.assertRegex(self.delivery, r'tool_error=false.*success=false.*未投递')
+        self.assertRegex(self.delivery, r'投递不明.*不得重发')
+        self.assertRegex(self.delivery, r'success=true.*resumedAgentId.*目标')
+        self.assertRegex(self.delivery, r'task-id.*tool-use-id.*终态')
+        self.assertRegex(self.delivery, r'`main`.*不要求.*resumedAgentId')
+
+
 class WireContractTests(unittest.TestCase):
     def test_command_digest_uses_the_same_fixed_wire_bytes_in_both_processes(self):
         # Use literal wire bytes rather than the production serializer as the oracle.
@@ -44,6 +74,66 @@ class WireContractTests(unittest.TestCase):
             self.assertNotEqual(encode(dict(command, argv=command['argv'][::-1])), digest)
             command['capture']['limits']['event_bytes'] += 1
             self.assertNotEqual(encode(command), digest)
+
+
+class MonitorHandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.request = dict(acked=True, deadline=100, deadline_epoch=3, alert_level=0, dispatched=1)
+        self.state = dict(schema=3, phase='verify', boot_id='boot', updated=1, pending={'r1': self.request},
+                          monitor_generation=1, monitor_serial=1, monitor_hold=None, monitor_candidate=None,
+                          monitor_failures=0, retiring=[], events=[], monitor=dict(
+                              generation=1, started=1, ready_deadline=31, ready=True, ready_at=2,
+                              expires=1000, task_id='watch1', timer_id='timer1'))
+        self.watch = monitor.Watch(1, 'boot', 2, 1800)
+
+    def apply(self, action, now, **fields):
+        runtime.monitor_v3(self.state, dict(action=action, **fields), now)
+
+    def alert(self, now, level):
+        event, = self.watch.check(self.state, now)
+        self.assertEqual(event['level'], level)
+        msg = {key: event[key] for key in ('request_id', 'monitor_generation', 'deadline_epoch', 'reason', 'level')}
+        msg['evidence'] = event['event_id']
+        self.apply('monitor-alert', now, **msg)
+        with self.assertRaises(runtime.Invalid):
+            self.apply('monitor-alert', now, **msg)
+        self.assertEqual(self.request['alert_level'], level)
+
+    def handover(self, now, generation):
+        self.apply('monitor-start', now, overlap_evidence='isolated fixture')
+        incoming = monitor.Watch(generation, 'boot', now, 1800)
+        self.assertEqual(incoming.check(self.state, now), [])
+        previous = self.state['monitor']
+        self.apply('monitor-ready', now + 1, monitor_generation=generation, duration=1800,
+                   task_id=f'watch{generation}', timer_id=f'timer{generation}')
+        self.assertEqual(self.watch.check(self.state, now + 2), [])
+        self.assertTrue(self.watch.done)
+        self.apply('monitor-exited', now + 2, monitor_generation=previous['generation'], evidence='exited',
+                   task_id=previous['task_id'], timer_id=previous['timer_id'])
+        self.watch = incoming
+
+    def test_monitor_consumer_acts_once_per_due_level_across_handover(self):
+        self.alert(100, 1)
+        self.handover(145, 2)
+        with self.assertRaises(runtime.Invalid):
+            self.apply('monitor-alert', 160, monitor_generation=1, request_id='r1', deadline_epoch=3,
+                       reason='no-progress', level=2, evidence='late')
+        self.alert(160, 2)
+        self.handover(190, 3)
+        self.alert(220, 3)
+        alerts = [e['level'] for e in self.state['events'] if e.get('action') == 'monitor-alert']
+        self.assertEqual(alerts, [1, 2, 3])
+        self.assertEqual(self.request['deadline'], 100)
+
+    def test_late_candidate_does_not_replace_active_monitor(self):
+        self.apply('monitor-start', 102, overlap_evidence='isolated fixture')
+        with self.assertRaises(runtime.Invalid):
+            self.apply('monitor-ready', 132, monitor_generation=2, duration=1800,
+                       task_id='watch2', timer_id='timer2')
+        self.apply('monitor-failed', 133, monitor_generation=2, evidence='timeout')
+        self.assertEqual(self.state['monitor_generation'], 1)
+        self.assertEqual(self.state['monitor_failures'], 1)
+        self.alert(160, 2)
 
 
 class HandoffFixture(unittest.TestCase):

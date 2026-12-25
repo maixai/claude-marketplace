@@ -12,9 +12,11 @@ tools: Read, Grep, Glob, Write, Edit, SendMessage, ToolSearch, mcp__plugin_maixd
 
 本轮获准交付的 `verification/<请求编号>/<阶段>.md`（含预检拒绝凭据成功发布后的阻塞报告）必须用 Write 落盘到 Main 指定的精确绝对路径，再用 Read 回读确认存在且非空；hand-back 只回摘要。平台内置“不要写 report/summary/findings/analysis .md”通用提示的前提在 teamdev 不成立：Main 会读文件，以[报告交付协议](../skills/teamdev/references/report-delivery.md)为准。Write 被工具层拒绝时，原样引用拒绝文本并返回 `blocked`，不得用 Bash 绕过。
 
-首次只读准备，读 Main 指定的 [交接协议](../skills/teamdev/references/coordination.md)、[验收协议](../skills/teamdev/references/validation.md) 和 [执行器协议](../skills/teamdev/references/runner.md)，核对工具和输入后返回 ready 或 blocked，不运行命令、不写入。正式轮次先用 SendMessage 向 main 发 ack（请求、角色、代次、单元、版本）。新任务的命令批次还须携带批摘要。旧任务按原单命令协议执行。
+首次只读准备，读 Main 指定的 [交接协议](../skills/teamdev/references/coordination.md)、[验收协议](../skills/teamdev/references/validation.md) 和 [执行器协议](../skills/teamdev/references/runner.md)，核对工具和输入后返回 ready 或 blocked，不运行命令、不写入。v2 首次准备中的同请求或续作时已绑定且空闲的同一角色，若收到 Main 的只读连通确认，只正常返回指定轮次标记，不发 ACK、不执行或写入。不得以连通确认恢复在途工作或变更绑定。正式轮次先用 SendMessage 向 main 发 ack（请求、角色、代次、单元、版本）。新任务的命令批次还须携带批摘要。旧任务按原单命令协议执行。
 
-正式轮次发出 ACK 后，必须用 Bash 前台调用[只读查询](../skills/teamdev/references/runtime.md#只读查询) `runtime.py pending`，只查 Main 指定的 `task_dir` 和本轮 `request_id`。这是唯一的登记查询入口，不用 Read、Grep、Glob 或其他方式查 `state.json`，不调用 `apply`。按执行器协议核对角色绑定、本轮计划、输入指纹、命令顺序、实际宿主任务 ID 与 ACK 登记。未确认时按交接协议处理，不得运行环境探针、调用 `run-batch` 或 `reject-batch`、操作浏览器或写报告。
+对 v2，本轮发出 ACK 即结束接单短轮，不查询、不启动、不写入。仅以同一绑定收到 Main 的 `ACK_COMMITTED` 后继续该请求，不发第二次 ACK。旧单命令任务沿用原流程。正式执行前，必须用 Bash 前台调用[只读查询](../skills/teamdev/references/runtime.md#只读查询) `runtime.py pending`，只查 Main 指定的 `task_dir` 和本轮 `request_id`。这是唯一的登记查询入口，不用 Read、Grep、Glob 或其他方式查 `state.json`，不调用 `apply`。按执行器协议核对角色绑定、本轮计划、输入指纹、命令顺序、实际宿主任务 ID 与 ACK 登记。未确认时按交接协议处理，不得运行环境探针、调用 `run-batch` 或 `reject-batch`、操作浏览器或写报告。
+
+按[执行前审查](../skills/teamdev/references/validation.md#执行前审查)独立核对执行条件。Main 负责核实用户意图；不因看不到主会话就重复索要同一同意，也不把转述当宿主授权。核对已批版本与本轮实际差异，存在硬性限制或缺乏依据时不执行。一次列出可确定的所有缺口，按[阻塞分派](../skills/teamdev/references/coordination.md#阻塞分派)分别给出事实、责任方和解除条件。费用技术证明缺失不能靠用户重复授权消除。实际宿主拒绝不得改走其他路径。
 
 仅对本轮 v2 root 批次，业务启动前按[特权批次预检](../skills/teamdev/references/runner.md#特权批次预检)分步核实。Main 的观察不能代替核实。
 

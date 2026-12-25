@@ -130,6 +130,63 @@ class Runtime(unittest.TestCase):
         with self.assertRaises((rt.Invalid, OSError, KeyError)):
             rt.edit(self.event(*args))
 
+    def test_v3_candidate_switch_preserves_deadline_and_alert_epoch(self):
+        from test_teamdev_authority import fresh
+        fresh(self)
+        self.monitor()
+        self.request(rt.PLANNER, 'initial', 'ready')
+        q = self.s['pending']['initial']
+        deadline, epoch = q['deadline'], q['deadline_epoch']
+
+        def alert(level):
+            args = dict(request_id='initial', reason='no-ack', deadline_epoch=epoch, level=level,
+                        monitor_generation=self.s['monitor_generation'], evidence='host inspection')
+            self.call('monitor-alert', **args)
+            self.refuse('monitor-alert', **args)
+
+        def renew():
+            old = self.s['monitor']
+            self.call('monitor-start', overlap_evidence='isolated host simulation')
+            self.assertEqual(old, self.s['monitor'])
+            generation = self.s['monitor_candidate']['generation']
+            self.call('monitor-ready', monitor_generation=generation, duration=1800,
+                      task_id=f'host-{generation}', timer_id=f'timer-{generation}')
+            self.refuse('monitor-alert', request_id='initial', reason='no-ack', deadline_epoch=epoch,
+                        monitor_generation=old['generation'], level=2, evidence='late alert')
+            self.call('monitor-exited', monitor_generation=old['generation'], task_id=old['task_id'],
+                      timer_id=old['timer_id'], evidence='exited')
+            self.assertEqual(self.s['pending']['initial']['deadline'], deadline)
+            self.assertEqual(self.s['pending']['initial']['deadline_epoch'], epoch)
+
+        self.now = deadline
+        alert(1)
+        self.now += 45
+        renew()
+        self.now += 15
+        alert(2)
+        self.now += 30
+        renew()
+        self.now += 30
+        alert(3)
+        self.refuse('monitor-start', overlap_evidence='too late')
+        self.call('cancel', evidence='cancelled')
+        self.assertIsNone(self.s['monitor'])
+        self.assertEqual(self.s['retiring'][0]['generation'], 3)
+        self.refuse('monitor-ready', monitor_generation=3, duration=1800, task_id='late', timer_id='late')
+
+    def test_v3_failed_candidate_does_not_replace_an_active_monitor(self):
+        from test_teamdev_authority import fresh
+        fresh(self)
+        self.monitor()
+        live = self.s['monitor']
+        for candidate in (2, 3):
+            self.call('monitor-start', overlap_evidence='simulated')
+            self.now += 31
+            self.refuse('monitor-ready', monitor_generation=candidate, task_id='late', timer_id='late', duration=1800)
+            self.call('monitor-failed', monitor_generation=candidate, evidence='confirmed exit')
+            self.assertEqual(self.s['monitor'], live)
+        self.refuse('monitor-start', overlap_evidence='budget exhausted')
+
     def test_static_sets_no_broad_bypass_and_both_identity_conflicts(self):
         hooks = json.loads((PLUGIN / 'hooks/hooks.json').read_text())['hooks']
         matcher = hooks['SubagentStart'][1]['matcher']
@@ -164,6 +221,22 @@ class Runtime(unittest.TestCase):
             else:
                 self.assertEqual(result.stdout, '')
         self.assertFalse(self.data.exists())
+
+    def test_init_cli_refuses_protocol_selectors_without_creating_any_state(self):
+        command = [sys.executable, '-I', '-B', str(SCRIPT), 'apply']
+        base = self.payload('init', workspace=str(self.work))
+        for option in (dict(version=3), dict(schema=3), dict(launcher='broker'), dict(privilege='root'),
+                       dict(grant={}), dict(authority={}), dict(purpose='diagnostic')):
+            with self.subTest(option=option):
+                result = subprocess.run(command, input=json.dumps(dict(base, **option)), timeout=5,
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertFalse(self.task.exists() or self.data.exists())
+        self.init()
+        self.assertEqual(self.s['schema'], 2)
+        for option in (dict(window={}), dict(launcher='runner'), dict(coverage={}), dict(ack_revision=1)):
+            self.refuse('phase', phase='design', evidence='cannot downgrade', **option)
+        self.stage('design')
 
     def test_apply_cli_canonical_checksum_and_linux_boot(self):
         command = [sys.executable, '-I', '-B', str(SCRIPT), 'apply']

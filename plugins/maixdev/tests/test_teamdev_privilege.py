@@ -11,6 +11,7 @@ from pathlib import Path
 import pwd
 import stat
 import subprocess
+import sys
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -69,6 +70,33 @@ class PreflightGuideTests(unittest.TestCase):
         for term in terms:
             with self.subTest(term=term):
                 self.assertIn(term, section)
+
+    def test_v2_handoff_guides_do_not_race_ack_registration(self):
+        # This checks the distributed instructions, not host notification delivery.
+        for section in (self.agent, self.handoff, self.before):
+            with self.subTest(guide=section[:24]):
+                self.assertLess(section.index('ACK_COMMITTED'), section.index('runtime.py pending'))
+                self.assertNotIn('发出 ACK 后自行用 Bash 前台查询', section)
+        self.require_terms(self.handoff, '只读接单短轮', '先 `launched` 再 `ack`', '不重放', '不能把接单通知当退出证明')
+        self.require_terms(self.handoff, '已绑定且空闲', '无在途工作', '只读连通确认', '不猜 ID')
+        self.require_terms(self.agent, '已绑定且空闲', '不发 ACK、不执行或写入')
+        entry = Path(__file__).resolve().parents[1] / 'skills/teamdev/SKILL.md'
+        self.assertRegex(entry.read_text(), r'仅 v2 Runner .*ACK_COMMITTED.*v1 .*不等待此通知')
+
+    def test_v2_issue_routing_keeps_evidence_and_consent_distinct(self):
+        refs = Path(__file__).resolve().parents[1] / 'skills/teamdev/references'
+        handoff = (refs / 'coordination.md').read_text().split('## 阻塞分派', 1)[1].split('\n## ', 1)[0]
+        rows = [row for row in handoff.splitlines() if row.startswith('| `')]
+        for reason, action in [('USER_APPROVAL_REQUIRED', '请用户决定'),
+                               ('HOST_PERMISSION_DENIED', '不换代理'),
+                               ('TECHNICAL_PROOF_MISSING', '不能以扩大用户授权代替证明'),
+                               ('UNSAFE_FIXTURE', '测试作者'), ('REPORT_PENDING', '不是重新启动业务的理由'),
+                               ('EXECUTION_UNKNOWN', '冻结')]:
+            with self.subTest(reason=reason):
+                matches = [row for row in rows if f'`{reason}`' in row]
+                self.assertEqual(len(matches), 1)
+                self.assertIn(action, matches[0].split('|')[2])
+        self.require_terms(handoff, '无相关新事实不得重派', '停止自动尝试', '跨用途有效')
 
     def test_registration_is_separate_from_limited_environment_probes(self):
         for name, section in [('agent', self.agent), ('handoff', self.handoff), ('runner', self.before)]:
@@ -200,6 +228,38 @@ class PrivilegeTests(fixture.BatchFixture):
 
     def record(self, name='.batch.json'):
         return json.loads((self.folder / name).read_bytes())
+
+    def test_v2_handoff_needs_committed_ack_not_just_a_notification(self):
+        # Stop at the actual commit boundary. This exercises the CLI, not a live agent.
+        original = self.apply
+        observed = []
+
+        def query():
+            result = subprocess.run(
+                [sys.executable, '-I', '-B', str(fixture.ROOT / 'runtime.py'), 'pending'],
+                input=json.dumps(dict(task_dir=str(self.task), request_id=REQUEST)), text=True,
+                capture_output=True, check=True, timeout=5)
+            return json.loads(result.stdout)['pending']
+
+        def intercept(action, **fields):
+            if action == 'ack':
+                observed.append(query())
+                self.invoke([sys.executable, '-I', '-B', str(fixture.ROOT / 'runner.py'),
+                             'run-batch', str(self.task), REQUEST, '1', self.batch_hash], 2)
+                self.assertFalse(self.folder.exists())
+            original(action, **fields)
+
+        with patch.object(self, 'apply', side_effect=intercept):
+            args = self.dispatch('baseline')
+        before, = observed
+        after = query()
+        self.assertFalse(before['acked'])
+        self.assertTrue(after['acked'])
+        for field in ('task_id', 'agent_id', 'generation', 'batch_sha256'):
+            self.assertEqual(before[field], after[field])
+        self.invoke(args)
+        self.finish(REQUEST, 'Both checks completed after registration.\n')
+        self.invoke(args, 2)
 
     def test_default_batch_keeps_original_wire_and_permissions(self):
         args = self.dispatch('baseline')

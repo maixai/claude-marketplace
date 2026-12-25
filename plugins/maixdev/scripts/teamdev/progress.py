@@ -34,16 +34,34 @@ def next_unit(p):
     return None
 
 
-def invalidate(s, a, unit=None, start=1):
+def closure(p, targets):
+    """Propagate in plan order. A dependent always loses its complete suffix."""
+    affected = {}
+    for row in p['units']:
+        name = row['id']
+        if affected.keys() & set(row['depends']):
+            affected[name] = 1
+        elif name in targets:
+            affected[name] = targets[name]
+    return affected
+
+
+def deliveries(p):
+    latest = {}
+    for record in sorted(p['completed'].values(), key=lambda r: r['revision']):
+        for raw in record.get('business', []):
+            latest[raw] = (record['unit'], record['inputs']['files'][raw])
+    return latest
+
+
+def invalidate(s, a, unit=None, start=1, targets=None):
     """Drop the affected suffix and transitive dependents, never the evidence."""
     p = s['progress']
     removed = set(FINAL)
-    affected = set()
-    for row in p['units']:
-        name = row['id']
-        if name == unit or affected.intersection(row['depends']) or start == 0:
-            affected.add(name)
-            removed.update(tasks(name)[start - 1 if name == unit else 0:])
+    if targets is None:
+        targets = {u['id']: 1 for u in p['units']} if start == 0 else {unit: start}
+    for name, level in closure(p, targets).items():
+        removed.update(tasks(name)[level - 1:])
     lost = {k: p['completed'].pop(k) for k in sorted(removed) if k in p['completed']}
     if lost:
         p['invalidated'].append(dict(revision=s['revision'] + 1, phase=a['phase'],

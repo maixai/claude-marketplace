@@ -91,6 +91,106 @@ class Progress(unittest.TestCase):
         self.complete('F02')
         return refs
 
+    def test_v3_drift_reopens_only_latest_owners_and_dependents_once(self):
+        from test_teamdev_authority import fresh, coverage
+        r = self.r
+        fresh(r)
+        asset = r.work / 'test.py'
+        asset.write_bytes(b'locked')
+        sources = [r.work / name for name in ('shared.py', 'independent.py', 'third.py', 'fourth.py')]
+        checks = [dict(id='screen', kind='browser', command=None, cases=[])]
+        r.plan = dict(files=list(map(str, [asset, *sources])), checks=checks, dirs=[], input_id='v1',
+                      conditions=rt.authority.ordinary_conditions(checks, []))
+        self.phase('baseline', coverage=coverage(r.plan, 4), tasks_sha256=r.task_plan(('-', '-', '-', 'U01')))
+        r.monitor()
+        r.bind(rt.RUNNER, 'runner')
+        r.commands = []
+
+        def interaction():
+            rid = 'screen-' + str(self.s['revision'])
+            r.register_v2(rid, interaction=['screen'], window=dict(preflight=90, interaction=120, report=600, margin=30))
+            self.call('dispatched', request_id=rid)
+            self.call('launched', request_id=rid, task_id='host')
+            msg = dict(r.msg, interaction_sha256=self.s['pending'][rid]['interaction_sha256'], task_id='host')
+            self.call('ack', **msg, terminal='ack')
+            msg.update(ack_revision=self.s['revision'])
+            self.call('execution-launched', **msg)
+            rt.edit(r.event(r.report, rt.RUNNER, 'runner'))
+            r.folder.mkdir(mode=0o700, parents=True)
+            r.report.write_bytes(b'mocked browser evidence')
+            h = sha(r.report.read_bytes())
+            self.call('finish', **msg, outcome='complete', terminal='done', side_effects='none',
+                      execution_task_id='host', report_sha256=h, interaction_ref='fixture')
+            return [dict(request_id=rid, report_sha256=h, check_ids=['screen'], decision_ref='reviewed')]
+
+        def deliver(unit, src):
+            if rt.DEV not in self.s['roles']:
+                r.bind(rt.DEV, 'developer')
+            rid = 'dev-' + str(self.s['revision'])
+            msg = r.request(rt.DEV, rid, files=[src])
+            self.call('ack', **msg)
+            src.write_text(rid)
+            self.call('finish', **msg, outcome='complete')
+            self.complete(unit + '-T2', request_id=rid)
+            self.phase('verify')
+            refs = interaction()
+            self.complete(unit + '-T3', batch_refs=refs)
+            return refs
+
+        refs = interaction()
+        self.call('protect', files=[str(asset)])
+        for n, src in enumerate(sources, 1):
+            unit = f'U{n:02}'
+            self.phase('test', unit=unit, batch_refs=refs)
+            self.phase('red')
+            refs = interaction()
+            self.complete(unit + '-T1', batch_refs=refs)
+            self.phase('develop', batch_refs=refs)
+            refs = deliver(unit, src)
+        for src in sources[::2]:
+            src.write_bytes(b'unattributed')
+        drift = self.read()['drift']
+        self.assertEqual(drift['targets'], {'U01': 2, 'U03': 2, 'U04': 1})
+        self.assertEqual(drift['retained'], ['U02'])
+        args = dict(phase='develop', unit='U01', targets=drift['targets'], evidence='reviewed',
+                    reopen_ref='repair', audit='authorized origins', drift=drift['files'])
+        self.refuse('reopen-units', **dict(args, targets={'U01': 2, 'U03': 2}))
+        self.refuse('reopen-units', **dict(args, drift={}))
+        asset.write_bytes(b'mutated')
+        self.refuse('reopen-units', **args)
+        asset.write_bytes(b'locked')
+        with patch.object(rt.progress.Document, 'publish', side_effect=OSError('interruption')):
+            with self.assertRaises(rt.Invalid):
+                self.call('reopen-units', **args)
+        r.s = rt.read_state(r.task)
+        self.assertEqual(self.read()['progress_status'], 'pending')
+        self.call('sync-progress')
+        self.assert_checked('U01-T1', 'U02-T1', 'U02-T2', 'U02-T3', 'U03-T1')
+        self.assertEqual(len(self.s['progress']['invalidated']), 1)
+        self.refuse('task-complete', item='U01-T2', decision='no-change', evidence='stale', no_change_ref='forged')
+        refs = deliver('U01', sources[0])
+        self.refuse('next-unit', unit='U04', phase='test', evidence='skip', batch_refs=refs)
+        self.call('next-unit', unit='U03', phase='develop', evidence='approved', batch_refs=refs)
+        refs = deliver('U03', sources[2])
+        self.call('next-unit', unit='U04', phase='test', evidence='approved', batch_refs=refs)
+        self.phase('red')
+        refs = interaction()
+        self.complete('U04-T1', batch_refs=refs)
+        self.phase('develop', batch_refs=refs)
+        refs = deliver('U04', sources[3])
+        self.phase('final', batch_refs=refs)
+        self.refuse('task-complete', item='F01', decision='pass', evidence='empty', batch_refs=[])
+        refs = interaction()
+        self.complete('F01', batch_refs=refs)
+        self.complete('F02')
+        self.complete('F03', user_ref='declined optional review')
+        self.call('monitor-stop', monitor_generation=1, evidence='exit', task_id='mon', timer_id='timer')
+        self.phase('summary', batch_refs=refs)
+        (r.task / 'summary.md').write_bytes(b'complete')
+        self.complete('F04', summary_sha256=sha(b'complete'))
+        self.call('close')
+        self.assertEqual(self.s['phase'], 'closed')
+
     def test_handoff_is_bound_to_exact_order_and_reviewed_unchecked_bytes(self):
         r = self.r
         r.init()
